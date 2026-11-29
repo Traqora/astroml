@@ -9,6 +9,7 @@ from astroml.tracking.training_report import TrainingReport
 from astroml.training.graph_objectives import (
     GraphObjective,
     NodeClassificationObjective,
+    ensure_finite_loss,
     validate_edge_index,
     validate_masks,
 )
@@ -99,6 +100,9 @@ def train(
         optimizer.zero_grad()
         out = model(data.x, data.edge_index)
         loss = objective.loss(out[data.train_mask], data.y[data.train_mask])
+        # Before backward(): a NaN or infinite loss gives non-finite gradients, and
+        # a single optimiser step on them ruins the weights (#1212).
+        train_loss = ensure_finite_loss(loss, epoch=epoch, phase="train")
         loss.backward()
         optimizer.step()
 

@@ -68,6 +68,14 @@ _RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _FINGERPRINT_RE = re.compile(r"^[0-9a-f]{64}$")
 _STAGING_SUFFIX = ".staging"
 _REPLACED_SUFFIX = ".replaced"
+_SENSITIVE_CONFIG_KEY_PARTS = (
+    "secret",
+    "password",
+    "credential",
+    "access_key",
+    "api_key",
+    "private_key",
+)
 
 
 class RunArtifactError(AstroMLError):
@@ -349,7 +357,7 @@ def write_run_artifacts(
     root: str | os.PathLike[str],
     run_id: str,
     *,
-    config: Mapping[str, Any],
+    config: Any,
     inputs: Mapping[str, Any],
     metrics: Mapping[str, Any],
     overwrite: bool = False,
@@ -360,7 +368,9 @@ def write_run_artifacts(
     Args:
         root: Directory that holds all runs (created if missing).
         run_id: Unique run identifier; see :func:`validate_run_id`.
-        config: Hyper-parameters / settings that produced the run.
+        config: Resolved hyper-parameters / settings that produced the run. A
+            mapping is stored as supplied; model objects with
+            ``model_dump(mode="json")`` are serialized with their defaults.
         inputs: Identifiers of the inputs (dataset name, snapshot hash, ...).
         metrics: Result metrics. Must be strict JSON: finite numbers only.
         overwrite: Replace an existing run with the same id instead of raising.
@@ -373,8 +383,9 @@ def write_run_artifacts(
             The existing run is untouched.
     """
     validate_run_id(run_id)
-    # Validate everything before touching the filesystem.
-    fingerprint = compute_fingerprint(config, inputs)
+    # Resolve and validate everything before touching the filesystem.
+    config_data = _redact_config_secrets(_resolved_config(config))
+    fingerprint = compute_fingerprint(config_data, inputs)
     _canonical_json(metrics)
 
     created = (created_at or datetime.now(timezone.utc)).isoformat()
@@ -394,7 +405,7 @@ def write_run_artifacts(
                 "run_id": run_id,
                 "created_at": created,
                 "fingerprint": fingerprint,
-                "config": dict(config),
+                "config": config_data,
                 "inputs": dict(inputs),
                 "artifacts": {"metrics": METRICS_FILE},
             },

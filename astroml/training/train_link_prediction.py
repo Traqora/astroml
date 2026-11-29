@@ -1,17 +1,17 @@
 from __future__ import annotations
 
 import argparse
-import random
+from pathlib import Path
 
 import torch
 from torch.optim import Adam
 
-from astroml.features.graph.snapshot import Edge
 from astroml.models.link_prediction import LinkPredictor
 from astroml.tasks.link_prediction_task import LedgerSplit, LinkPredictionTask
 
 FEATURE_DIM = 32
 from astroml.tasks.link_prediction_task import LinkPredictionTask
+from astroml.training.synthetic_dataset import generate_synthetic_ledger_dataset
 from astroml.training.graph_objectives import ensure_finite_loss
 
 
@@ -58,15 +58,18 @@ def train_link_prediction(
     neg_sampling_ratio: float = 1.0,
     epochs: int = 10,
     device: torch.device = torch.device("cpu"),
+    metadata_path: str | Path | None = None,
 ) -> None:
-    edges = _build_synthetic_ledger_edges(
+    dataset = generate_synthetic_ledger_dataset(
         num_accounts=num_accounts,
         num_edges=num_edges,
         num_ledgers=num_ledgers,
     )
+    if metadata_path is not None:
+        dataset.save_metadata(metadata_path)
 
     task = LinkPredictionTask(
-        edges,
+        dataset.edges,
         n_future=n_future,
         context_ledgers=context_ledgers,
         neg_sampling_ratio=neg_sampling_ratio,
@@ -97,6 +100,8 @@ def train_link_prediction(
             node_features = build_node_features(split.num_nodes, FEATURE_DIM).to(device)
             loss = task.train_step(model, optimizer, split, node_features)
         for split in splits:
+            node_features = dataset.features_for(split.node_index).to(device)
+            loss = task.train_step(model, optimizer, split, node_features)
             node_features = build_node_features(split.num_nodes).to(device)
             # ``train_step`` has already stepped the optimiser, so this stops the
             # run on divergence (#1212) but cannot prevent that one step.
@@ -108,6 +113,8 @@ def train_link_prediction(
         avg_loss = total_loss / len(training_splits)
         print(f"Epoch {epoch:3d}/{epochs} | Avg Loss: {avg_loss:.4f}")
 
+    eval_split = splits[-1]
+    node_features = dataset.features_for(eval_split.node_index).to(device)
     node_features = build_node_features(eval_split.num_nodes, FEATURE_DIM).to(device)
     metrics = task.evaluate(model, eval_split, node_features)
     print("Evaluation metrics:")
@@ -124,6 +131,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--context-ledgers", type=int, default=5)
     parser.add_argument("--neg-sampling-ratio", type=float, default=1.0)
     parser.add_argument("--epochs", type=int, default=10)
+    parser.add_argument("--metadata-path", type=Path)
     args = parser.parse_args(argv)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -136,6 +144,7 @@ def main(argv: list[str] | None = None) -> int:
         neg_sampling_ratio=args.neg_sampling_ratio,
         epochs=args.epochs,
         device=device,
+        metadata_path=args.metadata_path,
     )
     return 0
 

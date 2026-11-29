@@ -33,6 +33,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Mapping, Sequence
 
+from astroml.utils.environment import collect_environment
+
 logger = logging.getLogger(__name__)
 
 __all__ = ["EpochRecord", "TrainingReport"]
@@ -98,6 +100,10 @@ class TrainingReport:
             registry row; beyond the cap the report keeps the first and the
             most recent epochs and records how many were dropped, which is
             what a convergence curve actually needs.
+        environment: Interpreter, platform and package versions to store with the
+            run (issue #1217). Defaults to a snapshot of the current process taken
+            when the report is created, which is when the run starts. Pass a
+            mapping to record a specific environment, or ``{}`` to record none.
     """
 
     def __init__(
@@ -107,6 +113,7 @@ class TrainingReport:
         monitor: str | None = None,
         higher_is_better: bool | None = None,
         max_epochs_retained: int = 500,
+        environment: Mapping[str, Any] | None = None,
     ) -> None:
         if max_epochs_retained < 2:
             raise ValueError("max_epochs_retained must be at least 2")
@@ -123,6 +130,9 @@ class TrainingReport:
         self._records: list[EpochRecord] = []
         self._dropped = 0
         self._started_at = datetime.now(timezone.utc)
+        self.environment: dict[str, Any] = (
+            collect_environment() if environment is None else dict(environment)
+        )
 
     # -- recording ----------------------------------------------------------
 
@@ -179,11 +189,17 @@ class TrainingReport:
         Validation is what "best" should mean; training is the fallback for a
         loop that never evaluates, where the alternative is no best epoch at
         all.
+
+        An epoch whose ``<monitor>_defined`` flag is ``0.0`` has no meaningful
+        value (for example ROC-AUC on a split with a single class, reported as
+        0.5). It is skipped rather than ranked, so a degenerate validation split
+        can never be chosen as the best epoch.
         """
-        if self.monitor in record.val:
-            return record.val[self.monitor]
-        if self.monitor in record.train:
-            return record.train[self.monitor]
+        for split in (record.val, record.train):
+            if self.monitor in split:
+                if split.get(f"{self.monitor}_defined", 1.0) == 0.0:
+                    return None
+                return split[self.monitor]
         return None
 
     @property
@@ -221,6 +237,7 @@ class TrainingReport:
             "monitor": self.monitor,
             "higher_is_better": self.higher_is_better,
             "started_at": self._started_at.isoformat(),
+            "environment": dict(self.environment),
             "epochs_recorded": len(self._records) + self._dropped,
             "epochs_retained": len(self._records),
             "epochs_dropped": self._dropped,

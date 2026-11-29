@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import random
 
 import pytest
@@ -101,6 +102,116 @@ class TestSampleNegativeEdges:
         )
         assert len(negs) == len(set(negs))
 
+    def test_empty_and_saturated_graphs_return_no_negatives(self):
+        assert sample_negative_edges(0, set(), 10, rng=random.Random(0)) == []
+        saturated_pairs = {(u, v) for u in range(3) for v in range(3) if u != v}
+        assert sample_negative_edges(3, saturated_pairs, 10, rng=random.Random(0)) == []
+
+    def test_dense_graph_returns_only_feasible_negative_pairs(self):
+        positives = {(0, 1), (1, 0), (0, 2), (2, 0), (1, 2)}
+        negatives = sample_negative_edges(
+            num_nodes=3,
+            positive_set=positives,
+            num_samples=10,
+            max_attempts=100,
+            rng=random.Random(3),
+        )
+        assert negatives == [(2, 1)]
+
+    def test_invalid_sampling_bounds_raise(self):
+        with pytest.raises(ValueError, match="num_nodes"):
+            sample_negative_edges(-1, set(), 1)
+        with pytest.raises(ValueError, match="num_samples"):
+            sample_negative_edges(2, set(), -1)
+
+
+class TestSyntheticLedgerDataset:
+    def test_generation_is_reproducible_and_metadata_persists(self, tmp_path):
+        from astroml.training.synthetic_dataset import generate_synthetic_ledger_dataset
+
+        dataset = generate_synthetic_ledger_dataset(
+            num_accounts=5, num_edges=15, num_ledgers=8, feature_dim=4, seed=10
+        )
+        repeated = generate_synthetic_ledger_dataset(
+            num_accounts=5, num_edges=15, num_ledgers=8, feature_dim=4, seed=10
+        )
+
+        assert dataset.edges == repeated.edges
+        assert torch.equal(dataset.node_features, repeated.node_features)
+        assert dataset.features_for({"account_1": 0, "account_0": 1}).shape == (2, 4)
+
+        metadata_path = dataset.save_metadata(tmp_path / "metadata" / "dataset.json")
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+        assert metadata["node_count"] == 5
+        assert metadata["edge_count"] == 15
+        assert metadata["first_timestamp"] == min(edge.timestamp for edge in dataset.edges)
+        assert metadata["last_timestamp"] == max(edge.timestamp for edge in dataset.edges)
+        assert metadata["seed"] == 10
+        assert dataset.lineage.start.timestamp() == 1
+        assert dataset.lineage.end.timestamp() == 8
+
+    def test_empty_dataset_has_empty_bounds_and_rejects_impossible_edges(self):
+        from astroml.training.synthetic_dataset import generate_synthetic_ledger_dataset
+
+        dataset = generate_synthetic_ledger_dataset(
+            num_accounts=0, num_edges=0, num_ledgers=1, feature_dim=4
+        )
+        assert dataset.node_features.shape == (0, 4)
+        assert dataset.lineage.first_timestamp is None
+        assert dataset.lineage.last_timestamp is None
+
+        with pytest.raises(ValueError, match="at least two accounts"):
+            generate_synthetic_ledger_dataset(num_accounts=1, num_edges=1)
+
+
+class _FixedScoreModel:
+    def eval(self):
+        return self
+
+    def encode(self, node_features, edge_index):
+        return node_features.new_zeros((node_features.shape[0], 1))
+
+    def decode(self, embeddings, edge_index):
+        return embeddings.new_zeros((edge_index.shape[1],))
+
+
+class TestLinkPredictionEvaluationBoundaries:
+    def test_empty_evaluation_returns_defined_metrics(self):
+        task = LinkPredictionTask([], n_future=1)
+        split = LedgerSplit(context_edges=[], future_edges=[], node_index={})
+
+        assert task.evaluate(_FixedScoreModel(), split, torch.empty((0, 1))) == {
+            "auc": 0.5,
+            "avg_precision": 0.0,
+        }
+
+    def test_single_class_evaluation_returns_defined_metrics(self):
+        task = LinkPredictionTask([], n_future=1)
+        positive_edges = [Edge("a", "b", 1), Edge("b", "a", 1)]
+        split = LedgerSplit(
+            context_edges=[],
+            future_edges=positive_edges,
+            node_index={"a": 0, "b": 1},
+        )
+
+        assert task.evaluate(_FixedScoreModel(), split, torch.zeros((2, 1))) == {
+            "auc": 0.5,
+            "avg_precision": 1.0,
+        }
+
+    def test_two_class_evaluation_returns_ranked_metrics(self):
+        task = LinkPredictionTask([], n_future=1, seed=0)
+        split = LedgerSplit(
+            context_edges=[],
+            future_edges=[Edge("a", "b", 1)],
+            node_index={"a": 0, "b": 1, "c": 2},
+        )
+
+        assert task.evaluate(_FixedScoreModel(), split, torch.zeros((3, 1))) == {
+            "auc": 0.5,
+            "avg_precision": 0.5,
+        }
+
 
 # ---------------------------------------------------------------------------
 # LinkPredictionTask.build_splits
@@ -191,13 +302,30 @@ class TestSampleNegatives:
             assert (neg[0, i].item(), neg[1, i].item()) not in future_pairs
 
 
+class TestLinkPredictionTrainingContract:
+    def test_train_step_rejects_features_with_wrong_model_width(self):
+        edges = [Edge("a", "b", 1), Edge("b", "c", 1), Edge("a", "c", 2)]
+        split = LedgerSplit(
+            context_edges=edges[:2],
+            future_edges=edges[2:],
+            node_index={"a": 0, "b": 1, "c": 2},
+        )
+        task = LinkPredictionTask(edges, n_future=1)
+        model = torch.nn.Linear(4, 1)
+        model.input_dim = 4
+        optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+
+        with pytest.raises(ValueError, match="model input_dim=4"):
+            task.train_step(model, optimizer, split, torch.randn(3, 3))
+
+
 # ---------------------------------------------------------------------------
 # LinkPredictor model (unit tests — no GCN forward, just decoder logic)
 # ---------------------------------------------------------------------------
 
 
 class TestLinkPredictorDecoder:
-    """Test the decoder and loss without running a full GCN forward."""
+    """Test encoder, decoder, and loss contracts."""
 
     def _dummy_embeddings(self, n=8, dim=16) -> torch.Tensor:
         torch.manual_seed(0)
@@ -214,6 +342,84 @@ class TestLinkPredictorDecoder:
         edge_index = torch.tensor([[0, 1, 2], [1, 2, 3]], dtype=torch.long)
         scores = model.decode(z, edge_index)
         assert scores.shape == (3,)
+
+    def test_encode_and_forward_shapes(self):
+        try:
+            from astroml.models.link_prediction import LinkPredictor
+        except ImportError:
+            pytest.skip("torch_geometric not installed")
+
+        model = LinkPredictor(input_dim=8, hidden_dims=[16], embedding_dim=12)
+        x = torch.randn(4, 8)
+        edge_index = torch.tensor([[0, 1], [1, 2]], dtype=torch.long)
+        query_edge_index = torch.tensor([[0, 2, 1], [2, 3, 0]], dtype=torch.long)
+
+        embeddings = model.encode(x, edge_index)
+        scores = model(x, edge_index, query_edge_index)
+
+        assert embeddings.shape == (4, 12)
+        assert scores.shape == (3,)
+
+    def test_encode_rejects_mismatched_feature_width(self):
+        try:
+            from astroml.models.link_prediction import LinkPredictor
+        except ImportError:
+            pytest.skip("torch_geometric not installed")
+
+        model = LinkPredictor(input_dim=8, hidden_dims=[16], embedding_dim=12)
+        with pytest.raises(ValueError, match="input_dim=8"):
+            model.encode(torch.randn(4, 7), torch.zeros((2, 0), dtype=torch.long))
+
+    def test_decode_rejects_noncanonical_edge_shape(self):
+        try:
+            from astroml.models.link_prediction import LinkPredictor
+        except ImportError:
+            pytest.skip("torch_geometric not installed")
+
+        model = LinkPredictor(input_dim=8, hidden_dims=[16], embedding_dim=12)
+        with pytest.raises(ValueError, match=r"shape \[2, E\]"):
+            model.decode(torch.randn(4, 12), torch.zeros((0, 2), dtype=torch.long))
+
+    def test_model_rejects_nonpositive_dimensions(self):
+        try:
+            from astroml.models.link_prediction import LinkPredictor
+        except ImportError:
+            pytest.skip("torch_geometric not installed")
+
+        with pytest.raises(ValueError, match="positive integers"):
+            LinkPredictor(input_dim=0, hidden_dims=[16], embedding_dim=12)
+
+
+class TestTemporalTrainingPartition:
+    def test_final_temporal_split_is_held_out(self):
+        pytest.importorskip("torch_geometric")
+        from astroml.training.train_link_prediction import _partition_train_eval_splits
+
+        train_split = LedgerSplit([], [Edge("a", "b", 1)], {"a": 0, "b": 1})
+        overlapping_split = LedgerSplit(
+            [], [Edge("a", "b", 3), Edge("b", "a", 4)], {"a": 0, "b": 1}
+        )
+        eval_split = LedgerSplit([], [Edge("a", "b", 4)], {"a": 0, "b": 1})
+        splits = [train_split, overlapping_split, eval_split]
+        training_splits, eval_split = _partition_train_eval_splits(splits)
+
+        assert training_splits == [train_split]
+        assert eval_split is splits[-1]
+
+    def test_partition_requires_a_training_and_eval_split(self):
+        pytest.importorskip("torch_geometric")
+        from astroml.training.train_link_prediction import _partition_train_eval_splits
+
+        with pytest.raises(RuntimeError, match="At least two temporal splits"):
+            _partition_train_eval_splits([object()])
+
+    def test_partition_rejects_only_overlapping_training_windows(self):
+        pytest.importorskip("torch_geometric")
+        from astroml.training.train_link_prediction import _partition_train_eval_splits
+
+        split = LedgerSplit([], [Edge("a", "b", 4)], {"a": 0, "b": 1})
+        with pytest.raises(RuntimeError, match="No training split ends"):
+            _partition_train_eval_splits([split, split])
 
     def test_mlp_decoder_shape(self):
         try:

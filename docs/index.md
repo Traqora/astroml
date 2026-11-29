@@ -21,6 +21,7 @@ AstroML is a comprehensive machine learning framework for the Stellar network, p
 - [Model Interpretability](model-interpretability.md)
 - [Explainability Reports](explainability-reports.md)
 - [Data Quality Validation](DATA_QUALITY_VALIDATION.md)
+- [V1 Training Metrics](v1-training-metrics.md)
 
 ### Autonomous Agents
 - [LLM Agent Framework](agent-framework.md)
@@ -34,6 +35,7 @@ AstroML is a comprehensive machine learning framework for the Stellar network, p
 - [Configuration Reference](CONFIGURATION.md)
 - [V1 Run Artifacts](run-artifacts.md)
 - [V1 Errors](v1-errors.md)
+- [V1 Baseline Model](v1-baseline-model.md)
 - [Experiment Configuration](experiment-configs.md)
 - [Hydra Config Management (ADR 004)](adr/004-hydra-config-management.md)
 
@@ -51,6 +53,7 @@ AstroML is a comprehensive machine learning framework for the Stellar network, p
 - [GitOps Workflow](gitops-workflow.md)
 
 ### Operations
+- [Supported v1 Inference API](v1-inference-api.md)
 - [API Authentication for Deployed Inference](API_AUTHENTICATION.md)
 - [API Errors and Operator Actions](API_ERRORS.md)
 - [Alerting](ALERTING.md)

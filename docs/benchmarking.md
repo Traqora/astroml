@@ -1,6 +1,6 @@
 # AstroML Benchmarking Suite
 
-The AstroML benchmarking suite provides a standardized framework for evaluating Graph Neural Network (GNN) models on Stellar ledger data. This document explains how to use the benchmarking suite effectively.
+The AstroML benchmarking suite provides an evaluation scaffold for Graph Neural Network (GNN) models. Its current default loader generates synthetic data; it does not load or validate real Stellar ledger data.
 
 ## Overview
 
@@ -53,7 +53,8 @@ The benchmarking suite supports the following GNN models:
 
 2. **Link Predictor**
    - Task: Link prediction
-   - Parameters: `in_channels`, `hidden_channels`, `num_layers`, `dropout`
+    - Parameters: `in_channels`, `hidden_channels`, `num_layers`, `dropout`
+    - The supported v1 link-prediction workflow is the dedicated temporal training command below; the generic benchmark runner is not a link-prediction evaluator.
 
 3. **SAGE Encoder (GraphSAGE)**
    - Task: Inductive node classification
@@ -158,6 +159,38 @@ data_config = DataConfig(
     edge_noise=0.1         # Noise level for edges
 )
 ```
+
+## Offline Temporal Dataset
+
+The link-prediction workflow provides a deterministic, in-memory fixture without database, DVC, or artifact-store dependencies:
+
+```python
+from astroml.training.synthetic_dataset import generate_synthetic_ledger_dataset
+
+dataset = generate_synthetic_ledger_dataset(seed=42)
+dataset.save_metadata("artifacts/synthetic-ledger.json")
+```
+
+The generator creates directed edges without self-loops over integer timestamps in `[1, num_ledgers]`, plus seeded standard-normal node features. Metadata is written as a local JSON sidecar using `SnapshotLineage`, including node and edge counts, the configured time window, observed first/last timestamps, and seed. Empty datasets are supported and record observed timestamps as `null`. Non-empty graphs require at least two accounts. Synthetic features are not derived from edges and the fixture is not representative Stellar data.
+
+The training CLI can persist the same metadata alongside a run:
+
+```bash
+python -m astroml.training.train_link_prediction --metadata-path artifacts/synthetic-ledger.json
+```
+
+Negative sampling uses directed non-self pairs. The requested sample count is capped by the number of eligible pairs, and random draws are bounded by `target_count * max_attempts`; a dense graph may therefore yield fewer negatives than requested, while a graph with no eligible pairs yields an empty tensor. Evaluation is defined for empty or single-class labels: AUC is the neutral sentinel `0.5`; average precision is `0.0` with no positives and `1.0` when every label is positive. These sentinel values indicate that ranking quality cannot be compared for that split.
+## V1 Link-Prediction Baseline
+
+Run the supported v1 path without a database or artifact service:
+
+```bash
+python -m astroml.training.train_link_prediction --epochs 10
+```
+
+This command uses a GCN encoder with `input_dim=32`, `hidden_dims=[64]`, and `embedding_dim=32`, followed by the dot-product decoder. Its contracts are `node_features: float[N, 32]`, context and query edge indices: `long[2, E]`, encoded embeddings: `float[N, 32]`, and raw query logits: `float[E]`. Invalid model dimensions, feature widths, or edge-index shapes fail with a clear error.
+
+The synthetic ledger edges and node features use fixed seeds for repeatable input generation. The dataset is only a smoke-test fixture: edges are randomly generated, node features are random and unrelated to edges, and it contains no real Stellar transactions, engineered ledger features, or representative class balance. Results from it are not evidence of real-world predictive quality. The final chronological window is reserved for evaluation. Earlier training windows whose positive edges overlap that window are excluded; at least one non-overlapping training window is required.
 
 ## Training Configuration
 

@@ -9,7 +9,7 @@ it extracts the fields it knows and leaves the rest empty.
 | Operation type | Receiver | Amount | Asset |
 | --- | --- | --- | --- |
 | `payment` | `to` | `amount` | payment asset |
-| `create_account` | `account` | `starting_balance` | `XLM` |
+| `create_account` | `account` | `starting_balance` | `UNKNOWN` (no asset fields in the payload) |
 | `account_merge` | `into` | none (not in the operation payload) | `UNKNOWN` |
 | `path_payment_strict_send` / `path_payment_strict_receive` | `to` | `destination_amount`, else `source_amount` | via `normalize_path_payment_hops` (one record per hop) |
 

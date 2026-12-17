@@ -27,6 +27,7 @@ nav:
   - API Errors: API_ERRORS.md
   - Model Registry: model-registry.md
   - Feature Store: FEATURE_STORE.md
+  - Feature Version Compatibility: FEATURE_VERSION_COMPATIBILITY.md
   - Model Cards: models/index.md
   - Pipelines: pipelines/index.md
   - Contributor Roadmap: contributor-roadmap.md

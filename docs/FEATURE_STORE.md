@@ -448,6 +448,9 @@ useful for ad-hoc caching of expensive computations.
 
 ## Feature Versioning
 
+> **Compatibility rules:** which version a read or write touches, the storage format, and freshness
+> guarantees are defined in [Feature Version Compatibility Rules](FEATURE_VERSION_COMPATIBILITY.md).
+
 ### Creating Versions
 
 ```python
@@ -633,7 +636,7 @@ if feature_def is None:
 
 ### Version Management
 
-1. **Semantic Versioning**: Use meaningful version numbers
+1. **Integer Versions**: Bump the version whenever values are no longer interchangeable (see [compatibility rules](FEATURE_VERSION_COMPATIBILITY.md#when-to-create-a-new-version))
 2. **Change Tracking**: Document all changes thoroughly
 3. **Approval Process**: Use status transitions for deployment
 4. **Backward Compatibility**: Maintain compatibility when possible

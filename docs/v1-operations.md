@@ -26,6 +26,47 @@ existing parent must be writable, and all supplied paths must resolve to
 different files. Missing output parent directories are created only after all
 paths pass validation. Invalid paths fail before the source file is modified.
 
+## Account feature schema and configured windows
+
+The required v1 account feature table has exactly four columns:
+`account_id` (non-null string), `feature_name` (non-null string),
+`feature_value` (non-null float), and `timestamp` (non-null datetime). The
+supported feature name is `transaction_frequency`. Validate a table with
+`validate_dataframe(df, "v1_account_feature")`.
+
+`compute_transaction_frequency(df, window="7d", snapshot_time=...)` returns
+that schema. `window` accepts duration strings (`"7d"`, `"24h"`, `"30m"`,
+`"60s"`), a `pandas.Timedelta`, or a number of days. `window_days` is an alias
+for a numeric window; `as_of` is an alias for `snapshot_time`. Supplying both
+aliases for the same argument is an error.
+
+The computation uses the inclusive interval
+`[snapshot_time - window, snapshot_time]` and never reads transactions after
+the snapshot time. `feature_value` is the number of transactions in that
+interval divided by the window length in days. Rows are ordered by
+`account_id`, making a fixed snapshot deterministic regardless of input order.
+Accounts with no transaction in the window are omitted. An empty input with an
+explicit `snapshot_time` returns an empty table with the four schema columns;
+without a snapshot time it raises `ValueError`. Invalid windows, conflicting
+aliases, and missing input columns also raise `ValueError`.
+
+```python
+import pandas as pd
+
+from astroml.features import compute_transaction_frequency
+
+df = pd.DataFrame(
+    {
+        "account_id": ["a1", "a1", "a2"],
+        "timestamp": ["2024-01-01", "2024-01-05", "2024-01-09"],
+    }
+)
+features = compute_transaction_frequency(df, "7d", snapshot_time="2024-01-08")
+```
+
+This path uses in-memory pandas data and does not require PostgreSQL, Redis,
+or any other optional service.
+
 ## Startup model loading
 
 Set `MODEL_ARTIFACT_PATH` to a trusted local model artifact to load it once

@@ -406,6 +406,26 @@ class SnapshotWindow:
         """
         return snapshot_lineage(self, snapshot_id=snapshot_id, seed=seed)
 
+    def stable_node_ids(self) -> tuple[str, ...]:
+        """Canonical node ids, sorted and deduplicated (#1156).
+
+        The window's ``nodes`` set is unordered; this is the deterministic
+        sequence to persist or to align a feature matrix against.
+        """
+        from .node_ids import account_node_ids
+
+        return account_node_ids(self.nodes)
+
+    def node_index(self) -> dict[str, int]:
+        """Deterministic ``node id -> row index`` mapping for this window.
+
+        Sorted by node id, so the same node set always produces the same
+        mapping regardless of row order or window index.
+        """
+        from .node_ids import NodeIndex
+
+        return NodeIndex.from_addresses(self.nodes).as_dict()
+
 
 @dataclass(frozen=True)
 class SnapshotLineage:

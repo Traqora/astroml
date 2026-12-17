@@ -151,6 +151,20 @@ def _invalid_window_bounds_error(start_ts: int, end_ts: int) -> SnapshotWindowEr
     )
 
 
+def _invalid_datetime_window_bounds_error(t0: datetime, t_now: datetime) -> SnapshotWindowError:
+    return SnapshotWindowError(
+        ProblemDetail(
+            type=f"{_PROBLEM_TYPE_BASE}/invalid-window-bounds",
+            title="Invalid snapshot window bounds",
+            status=400,
+            detail=(
+                "t0 must be <= t_now "
+                f"(got t0={t0.isoformat()}, t_now={t_now.isoformat()})"
+            ),
+        )
+    )
+
+
 def _invalid_day_count_error(days: int) -> SnapshotWindowError:
     return SnapshotWindowError(
         ProblemDetail(
@@ -550,6 +564,80 @@ def _parse_window_size(window: str) -> timedelta:
     raise _unknown_window_unit_error(window, unit)
 
 
+@dataclass(frozen=True)
+class WindowBounds:
+    """One window of the snapshot series, with its boundary semantics.
+
+    ``[start, end)`` for every window except the last, whose ``end`` is
+    ``t_now`` itself and is included. ``is_final`` is what distinguishes the
+    two, so a consumer never has to re-derive it from the timestamps.
+
+    Adjacent non-overlapping windows share an endpoint: window N's ``end`` is
+    window N+1's ``start``, and a row at exactly that instant belongs to
+    window N+1 only (see :func:`_end_bound_filter`). Rolling windows
+    (``step < window``) deliberately overlap.
+    """
+
+    index: int
+    start: datetime
+    end: datetime
+    is_final: bool
+
+    def contains(self, moment: datetime) -> bool:
+        """Whether ``moment`` falls inside this window's bounds."""
+        if moment < self.start:
+            return False
+        return moment <= self.end if self.is_final else moment < self.end
+
+
+def iter_window_bounds(
+    t0: datetime,
+    t_now: datetime,
+    window: str,
+    step: str | None = None,
+) -> Iterator[WindowBounds]:
+    """Yield the window bounds of a snapshot series, in order.
+
+    This is the single definition every DB-backed builder uses:
+
+    * the first window starts at ``t0``;
+    * each window is ``[start, end)``, except the last, which ends at
+      ``t_now`` and includes it;
+    * the final window may be shorter than ``window`` -- it is clamped to
+      ``t_now``, never padded;
+    * ``step`` defaults to ``window`` (non-overlapping tiling); a smaller
+      step produces rolling, overlapping windows;
+    * a zero-width range (``t0 == t_now``) has no windows, and
+      ``t0 > t_now`` is rejected rather than silently yielding nothing.
+
+    Args:
+        t0: Start of the first window.
+        t_now: End of the last window.
+        window: Window size, e.g. ``'7d'``, ``'24h'``, ``'3600s'``.
+        step: Slide step; defaults to ``window``.
+
+    Yields:
+        :class:`WindowBounds` with increasing ``index``.
+
+    Raises:
+        SnapshotWindowError: ``t0 > t_now``.
+        ValueError: ``window`` or ``step`` is malformed or not positive.
+    """
+    win_delta = _parse_window_size(window)
+    step_delta = _parse_window_size(step) if step else win_delta
+
+    if t0 > t_now:
+        raise _invalid_datetime_window_bounds_error(t0, t_now)
+
+    start = t0
+    index = 0
+    while start < t_now:
+        end = min(start + win_delta, t_now)
+        yield WindowBounds(index=index, start=start, end=end, is_final=end >= t_now)
+        start += step_delta
+        index += 1
+
+
 def _snapshot_ordering() -> tuple:
     """The total order every DB-backed snapshot query sorts by — issue #732.
 
@@ -705,9 +793,6 @@ def iter_db_snapshot_edges(
 
         session = get_session()
 
-    win_delta = _parse_window_size(window)
-    step_delta = _parse_window_size(step) if step else win_delta
-
     if t_now is None:
         t_now = datetime.now(timezone.utc)
 
@@ -722,12 +807,7 @@ def iter_db_snapshot_edges(
     if t0.tzinfo is None:
         t0 = t0.replace(tzinfo=timezone.utc)
 
-    window_start = t0
-    index = 0
-
-    while window_start < t_now:
-        window_end = min(window_start + win_delta, t_now)
-
+    for bounds in iter_window_bounds(t0, t_now, window, step):
         result = session.execute(
             select(
                 NormalizedTransaction.sender,
@@ -735,8 +815,8 @@ def iter_db_snapshot_edges(
                 NormalizedTransaction.timestamp,
             )
             .where(
-                NormalizedTransaction.timestamp >= _naive_utc_bound(window_start),
-                _end_bound_filter(NormalizedTransaction.timestamp, window_end, t_now),
+                NormalizedTransaction.timestamp >= _naive_utc_bound(bounds.start),
+                _end_bound_filter(NormalizedTransaction.timestamp, bounds.end, t_now),
                 NormalizedTransaction.receiver.isnot(None),
                 NormalizedTransaction.sender != NormalizedTransaction.receiver,
             )
@@ -755,12 +835,9 @@ def iter_db_snapshot_edges(
                 )
 
         yield (
-            SnapshotMeta(index=index, start=window_start, end=window_end),
+            SnapshotMeta(index=bounds.index, start=bounds.start, end=bounds.end),
             _edges_iter(),
         )
-
-        window_start += step_delta
-        index += 1
 
 
 def _build_snapshot_window(
@@ -971,9 +1048,6 @@ def iter_db_snapshots(
 
         session = get_session()
 
-    win_delta = _parse_window_size(window)
-    step_delta = _parse_window_size(step) if step else win_delta
-
     if chunk_size is None or chunk_size <= 0:
         chunk_size = 100_000
 
@@ -992,8 +1066,7 @@ def iter_db_snapshots(
     if t0.tzinfo is None:
         t0 = t0.replace(tzinfo=timezone.utc)
 
-    window_start = t0
-    index = 0
+    bounds_iter = iter_window_bounds(t0, t_now, window, step)
 
     if workers > 1 and not session_provided:
         session.close()
@@ -1003,20 +1076,22 @@ def iter_db_snapshots(
         next_index_to_yield = 0
 
         with ThreadPoolExecutor(max_workers=workers) as executor:
-            while window_start < t_now or futures:
-                while window_start < t_now and len(futures) < workers:
-                    window_end = min(window_start + win_delta, t_now)
-                    future = executor.submit(
+            exhausted = False
+            while not exhausted or futures:
+                while not exhausted and len(futures) < workers:
+                    try:
+                        bounds = next(bounds_iter)
+                    except StopIteration:
+                        exhausted = True
+                        break
+                    futures[bounds.index] = executor.submit(
                         _build_snapshot_window_with_retry,
-                        index,
-                        window_start,
-                        window_end,
+                        bounds.index,
+                        bounds.start,
+                        bounds.end,
                         chunk_size,
                         t_now,
                     )
-                    futures[index] = future
-                    window_start += step_delta
-                    index += 1
 
                 if not futures:
                     break
@@ -1034,17 +1109,15 @@ def iter_db_snapshots(
 
         return
 
-    while window_start < t_now:
-        window_end = min(window_start + win_delta, t_now)
-
+    for bounds in bounds_iter:
         result = session.execute(
             select(
                 NormalizedTransaction.sender,
                 NormalizedTransaction.receiver,
                 NormalizedTransaction.timestamp,
             ).where(
-                NormalizedTransaction.timestamp >= _naive_utc_bound(window_start),
-                _end_bound_filter(NormalizedTransaction.timestamp, window_end, t_now),
+                NormalizedTransaction.timestamp >= _naive_utc_bound(bounds.start),
+                _end_bound_filter(NormalizedTransaction.timestamp, bounds.end, t_now),
                 NormalizedTransaction.receiver.isnot(None),
                 NormalizedTransaction.sender != NormalizedTransaction.receiver,
             )
@@ -1071,17 +1144,14 @@ def iter_db_snapshots(
         del result  # Issue #546 — drop cursor buffers before the next window.
 
         window = SnapshotWindow(
-            index=index,
-            start=window_start,
-            end=window_end,
+            index=bounds.index,
+            start=bounds.start,
+            end=bounds.end,
             edges=edges,
             nodes=nodes,
         )
         validate_snapshot_window(window)
         yield window
-
-        window_start += step_delta
-        index += 1
 
 
 # ---------------------------------------------------------------------------
@@ -1147,9 +1217,6 @@ def parallel_build_snapshots(
             )
         )
 
-    win_delta = _parse_window_size(window)
-    step_delta = _parse_window_size(step) if step else win_delta
-
     # Resolve time bounds
     from sqlalchemy import func as sqlfunc
     from sqlalchemy import select
@@ -1175,15 +1242,11 @@ def parallel_build_snapshots(
     finally:
         session.close()
 
-    # Pre-compute all window arguments
-    windows_args: list[tuple[int, datetime, datetime, int, datetime]] = []
-    window_start = t0
-    index = 0
-    while window_start < t_now:
-        window_end = min(window_start + win_delta, t_now)
-        windows_args.append((index, window_start, window_end, chunk_size, t_now))
-        window_start += step_delta
-        index += 1
+    # Pre-compute all window arguments from the one boundary definition.
+    windows_args: list[tuple[int, datetime, datetime, int, datetime]] = [
+        (bounds.index, bounds.start, bounds.end, chunk_size, t_now)
+        for bounds in iter_window_bounds(t0, t_now, window, step)
+    ]
 
     if not windows_args:
         return []

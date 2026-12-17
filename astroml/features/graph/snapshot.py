@@ -49,7 +49,7 @@ import bisect
 import logging
 import time
 import uuid
-from collections.abc import Generator, Iterator, Sequence
+from collections.abc import Generator, Iterator, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -229,6 +229,83 @@ class Edge:
             f"Edge(src={_mask_account_id(self.src)!r}, "
             f"dst={_mask_account_id(self.dst)!r}, timestamp={self.timestamp!r})"
         )
+
+
+def _epoch_seconds(moment: datetime) -> int:
+    """Epoch seconds for a database timestamp.
+
+    ``normalized_transactions.timestamp`` is naive UTC by convention. Calling
+    ``datetime.timestamp()`` on a naive datetime interprets it in the host's
+    local timezone, so the same row produced different edge timestamps on
+    hosts with different ``TZ`` settings. Attaching UTC first makes the
+    conversion a property of the data instead.
+    """
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return int(moment.timestamp())
+
+
+def _row_value(row: Any, name: str) -> Any:
+    if isinstance(row, Mapping):
+        return row.get(name)
+    return getattr(row, name, None)
+
+
+def payment_edge(
+    sender: str | None,
+    receiver: str | None,
+    timestamp: datetime | None,
+) -> Edge | None:
+    """Build the graph edge for one normalized payment row, if it is one.
+
+    The rules that define the graph live here rather than only in each SQL
+    query, so a caller that hands over rows directly gets the same graph:
+
+    * no receiver -> ``None``: a contract call or similar is not a payment;
+    * sender == receiver -> ``None``: self-payments are not edges (a self-loop
+      makes degree-based features lie);
+    * otherwise a directed ``sender -> receiver`` edge stamped with the
+      ledger close time as UTC epoch seconds.
+
+    Args:
+        sender: Source account address.
+        receiver: Destination account address, or None.
+        timestamp: Ledger close time (naive UTC or timezone-aware).
+
+    Returns:
+        The edge, or ``None`` when the row does not describe a payment
+        between two distinct accounts.
+
+    Raises:
+        ValueError: ``sender`` is missing/blank, or ``timestamp`` is missing.
+    """
+    if sender is None or not str(sender).strip():
+        raise ValueError("payment row has no sender")
+    if receiver is not None and not str(receiver).strip():
+        raise ValueError("payment row has a blank receiver")
+    if receiver is None or sender == receiver:
+        return None
+    if timestamp is None:
+        raise ValueError("payment row has no timestamp")
+    return Edge(src=sender, dst=receiver, timestamp=_epoch_seconds(timestamp))
+
+
+def edges_from_payment_rows(rows: Iterator[Any]) -> Iterator[Edge]:
+    """Yield the payment edges of ``rows``, in the order the rows arrive.
+
+    Rows may be ORM objects, SQLAlchemy rows or mappings carrying
+    ``sender``, ``receiver`` and ``timestamp``. Non-payment rows are skipped
+    (see :func:`payment_edge`); malformed ones raise ``ValueError`` rather
+    than silently disappearing.
+    """
+    for row in rows:
+        edge = payment_edge(
+            _row_value(row, "sender"),
+            _row_value(row, "receiver"),
+            _row_value(row, "timestamp"),
+        )
+        if edge is not None:
+            yield edge
 
 
 class SnapshotOrderingError(ValueError):
@@ -747,12 +824,7 @@ def iter_db_snapshot_edges(
         )
 
         def _edges_iter(_result=result) -> Iterator[Edge]:
-            for row in _result:
-                yield Edge(
-                    src=row.sender,
-                    dst=row.receiver,
-                    timestamp=int(row.timestamp.timestamp()),
-                )
+            yield from edges_from_payment_rows(iter(_result))
 
         yield (
             SnapshotMeta(index=index, start=window_start, end=window_end),
@@ -814,12 +886,7 @@ def _build_snapshot_window(
             edges: list[Edge] = []
             nodes: set[str] = set()
 
-            for row in result.yield_per(chunk_size):
-                edge = Edge(
-                    src=row.sender,
-                    dst=row.receiver,
-                    timestamp=int(row.timestamp.timestamp()),
-                )
+            for edge in edges_from_payment_rows(result.yield_per(chunk_size)):
                 edges.append(edge)
                 nodes.add(edge.src)
                 nodes.add(edge.dst)
@@ -1058,12 +1125,7 @@ def iter_db_snapshots(
 
         # Stream rows in chunks to keep the working set bounded even for long
         # windows. This avoids pulling the full result set into memory at once.
-        for row in result.yield_per(chunk_size):
-            edge = Edge(
-                src=row.sender,
-                dst=row.receiver,
-                timestamp=int(row.timestamp.timestamp()),
-            )
+        for edge in edges_from_payment_rows(result.yield_per(chunk_size)):
             edges.append(edge)
             nodes.add(edge.src)
             nodes.add(edge.dst)

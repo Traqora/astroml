@@ -550,6 +550,36 @@ def _parse_window_size(window: str) -> timedelta:
     raise _unknown_window_unit_error(window, unit)
 
 
+def _iter_window_slices(
+    t0: datetime,
+    t_now: datetime,
+    win_delta: timedelta,
+    step_delta: timedelta,
+) -> Iterator[tuple[int, datetime, datetime]]:
+    """Yield ``(index, start, end)`` for a snapshot series.
+
+    A zero-width range (``t0 == t_now``) is a real, empty window rather than
+    no windows at all: it yields exactly one slice whose bounds are equal.
+    Callers that index the first window (or persist one row per window) then
+    get a valid empty snapshot instead of ``StopIteration`` / an empty list
+    they have to special-case. An inverted range still yields nothing.
+    """
+    if win_delta <= timedelta(0) or step_delta <= timedelta(0):
+        raise ValueError("win_delta and step_delta must be positive")
+
+    if t0 == t_now:
+        yield 0, t0, t_now
+        return
+
+    index = 0
+    start = t0
+    while start < t_now:
+        end = min(start + win_delta, t_now)
+        yield index, start, end
+        start += step_delta
+        index += 1
+
+
 def _snapshot_ordering() -> tuple:
     """The total order every DB-backed snapshot query sorts by — issue #732.
 
@@ -708,6 +738,9 @@ def iter_db_snapshot_edges(
     win_delta = _parse_window_size(window)
     step_delta = _parse_window_size(step) if step else win_delta
 
+    if chunk_size is None or chunk_size <= 0:
+        chunk_size = DEFAULT_STREAM_CHUNK_SIZE
+
     if t_now is None:
         t_now = datetime.now(timezone.utc)
 
@@ -722,12 +755,9 @@ def iter_db_snapshot_edges(
     if t0.tzinfo is None:
         t0 = t0.replace(tzinfo=timezone.utc)
 
-    window_start = t0
-    index = 0
-
-    while window_start < t_now:
-        window_end = min(window_start + win_delta, t_now)
-
+    for index, window_start, window_end in _iter_window_slices(
+        t0, t_now, win_delta, step_delta
+    ):
         result = session.execute(
             select(
                 NormalizedTransaction.sender,
@@ -759,9 +789,6 @@ def iter_db_snapshot_edges(
             _edges_iter(),
         )
 
-        window_start += step_delta
-        index += 1
-
 
 def _build_snapshot_window(
     index: int,
@@ -789,6 +816,11 @@ def _build_snapshot_window(
 
     from astroml.db.schema import NormalizedTransaction
     from astroml.db.session import get_session
+
+    if chunk_size is None or chunk_size <= 0:
+        # SQLAlchemy rejects yield_per(0); an empty/misconfigured chunk size
+        # must not turn an otherwise empty window into a crash.
+        chunk_size = DEFAULT_STREAM_CHUNK_SIZE
 
     build_started = time.perf_counter()
     attempt = 0
@@ -992,8 +1024,7 @@ def iter_db_snapshots(
     if t0.tzinfo is None:
         t0 = t0.replace(tzinfo=timezone.utc)
 
-    window_start = t0
-    index = 0
+    slices = _iter_window_slices(t0, t_now, win_delta, step_delta)
 
     if workers > 1 and not session_provided:
         session.close()
@@ -1003,10 +1034,15 @@ def iter_db_snapshots(
         next_index_to_yield = 0
 
         with ThreadPoolExecutor(max_workers=workers) as executor:
-            while window_start < t_now or futures:
-                while window_start < t_now and len(futures) < workers:
-                    window_end = min(window_start + win_delta, t_now)
-                    future = executor.submit(
+            exhausted = False
+            while not exhausted or futures:
+                while not exhausted and len(futures) < workers:
+                    try:
+                        index, window_start, window_end = next(slices)
+                    except StopIteration:
+                        exhausted = True
+                        break
+                    futures[index] = executor.submit(
                         _build_snapshot_window_with_retry,
                         index,
                         window_start,
@@ -1014,9 +1050,6 @@ def iter_db_snapshots(
                         chunk_size,
                         t_now,
                     )
-                    futures[index] = future
-                    window_start += step_delta
-                    index += 1
 
                 if not futures:
                     break
@@ -1034,9 +1067,7 @@ def iter_db_snapshots(
 
         return
 
-    while window_start < t_now:
-        window_end = min(window_start + win_delta, t_now)
-
+    for index, window_start, window_end in slices:
         result = session.execute(
             select(
                 NormalizedTransaction.sender,
@@ -1079,9 +1110,6 @@ def iter_db_snapshots(
         )
         validate_snapshot_window(window)
         yield window
-
-        window_start += step_delta
-        index += 1
 
 
 # ---------------------------------------------------------------------------
@@ -1150,6 +1178,9 @@ def parallel_build_snapshots(
     win_delta = _parse_window_size(window)
     step_delta = _parse_window_size(step) if step else win_delta
 
+    if chunk_size is None or chunk_size <= 0:
+        chunk_size = DEFAULT_STREAM_CHUNK_SIZE
+
     # Resolve time bounds
     from sqlalchemy import func as sqlfunc
     from sqlalchemy import select
@@ -1175,15 +1206,13 @@ def parallel_build_snapshots(
     finally:
         session.close()
 
-    # Pre-compute all window arguments
-    windows_args: list[tuple[int, datetime, datetime, int, datetime]] = []
-    window_start = t0
-    index = 0
-    while window_start < t_now:
-        window_end = min(window_start + win_delta, t_now)
-        windows_args.append((index, window_start, window_end, chunk_size, t_now))
-        window_start += step_delta
-        index += 1
+    # Pre-compute all window arguments; a zero-width range is one empty window.
+    windows_args: list[tuple[int, datetime, datetime, int, datetime]] = [
+        (index, window_start, window_end, chunk_size, t_now)
+        for index, window_start, window_end in _iter_window_slices(
+            t0, t_now, win_delta, step_delta
+        )
+    ]
 
     if not windows_args:
         return []

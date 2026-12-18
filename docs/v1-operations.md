@@ -33,6 +33,11 @@ The required v1 account feature table has exactly four columns:
 `feature_value` (non-null float), and `timestamp` (non-null datetime). The
 supported feature name is `transaction_frequency`. Validate a table with
 `validate_dataframe(df, "v1_account_feature")`.
+V1 account-feature writes are exact: missing required columns, extra columns,
+unsupported feature names, null feature values, and incompatible dtypes are
+rejected before storage. Validation is enabled by default;
+`validate_schema=False` is an explicit opt-out and is not recommended for v1
+account batches.
 
 `compute_transaction_frequency(df, window="7d", snapshot_time=...)` returns
 that schema. `window` accepts duration strings (`"7d"`, `"24h"`, `"30m"`,

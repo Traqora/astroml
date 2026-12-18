@@ -2,6 +2,7 @@ import pandas as pd
 import pytest
 
 from astroml.features import compute_transaction_frequency
+from astroml.features.feature_store import FeatureStore
 from astroml.features.schema_validation import (
     V1_ACCOUNT_FEATURE_COLUMNS,
     V1_ACCOUNT_FEATURE_SCHEMA,
@@ -74,3 +75,39 @@ def test_v1_schema_rejects_null_feature_value():
 
     assert not validation.is_valid
     assert any(issue.column == "feature_value" for issue in validation.errors)
+
+
+def test_v1_store_rejects_extra_feature_columns(tmp_path):
+    store = FeatureStore(tmp_path / "feature_store", enable_parallel=False)
+    values = pd.DataFrame(
+        {
+            "account_id": ["acct_0"],
+            "feature_name": ["incoming_transaction_count"],
+            "feature_value": [2.0],
+            "timestamp": pd.to_datetime(["2024-01-08"]),
+            "unexpected": ["bad"],
+        }
+    )
+
+    result = store.store_feature("account_features", values)
+
+    assert not result.is_valid
+    assert any(issue.column == "__columns__" for issue in result.errors)
+    assert store.storage.get_feature_values("account_features_v1") is None
+
+
+def test_v1_store_rejects_null_feature_value(tmp_path):
+    store = FeatureStore(tmp_path / "feature_store", enable_parallel=False)
+    values = pd.DataFrame(
+        {
+            "account_id": ["acct_0"],
+            "feature_name": ["outgoing_transaction_count"],
+            "feature_value": [None],
+            "timestamp": pd.to_datetime(["2024-01-08"]),
+        }
+    )
+
+    result = store.store_feature("account_features", values)
+
+    assert not result.is_valid
+    assert any(issue.column == "feature_value" for issue in result.errors)

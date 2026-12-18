@@ -50,7 +50,9 @@ from astroml.utils.exceptions import AstroMLError
 from astroml.features.schema_validation import (
     FEATURE_VALUE_SCHEMA,
     ValidationResult,
+    V1_ACCOUNT_FEATURE_SCHEMA,
     dry_run_ingestion,
+    validate_dataframe,
 )
 from astroml.utils.exceptions import AstroMLError
 
@@ -1148,7 +1150,15 @@ class FeatureStore:
 
         # Validate schema if requested
         if validate_schema:
-            result = dry_run_ingestion(values, FEATURE_VALUE_SCHEMA, log_issues=True)
+            v1_columns = {
+                "account_id",
+                "feature_name",
+                "feature_value",
+                "timestamp",
+            }
+            is_v1_account_batch = bool(v1_columns.intersection(values.columns))
+            schema = V1_ACCOUNT_FEATURE_SCHEMA if is_v1_account_batch else FEATURE_VALUE_SCHEMA
+            result = validate_dataframe(values, schema, strict=True)
             if not result.is_valid and not dry_run:
                 logger.error("Schema validation failed, not storing feature")
                 return result

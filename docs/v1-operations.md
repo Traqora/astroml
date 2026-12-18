@@ -67,6 +67,23 @@ features = compute_transaction_frequency(df, "7d", snapshot_time="2024-01-08")
 This path uses in-memory pandas data and does not require PostgreSQL, Redis,
 or any other optional service.
 
+Stored v1 account features can be read for one account at an exact snapshot
+timestamp:
+
+```python
+features = store.get_features_by_account_snapshot(
+    "account_features",
+    "GAAZI...",
+    "2024-01-08",
+)
+```
+
+The read requires the stored frame to have `account_id` and `timestamp`
+columns. It filters both values before returning. An account or snapshot with
+no stored match returns an empty DataFrame; an unregistered feature or missing
+file returns `None`. Exact reads bypass the cache and do not fall back to
+another snapshot.
+
 ## Startup model loading
 
 Set `MODEL_ARTIFACT_PATH` to a trusted local model artifact to load it once

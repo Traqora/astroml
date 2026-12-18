@@ -67,6 +67,57 @@ features = compute_transaction_frequency(df, "7d", snapshot_time="2024-01-08")
 This path uses in-memory pandas data and does not require PostgreSQL, Redis,
 or any other optional service.
 
+## Asset diversity from normalized asset identifiers
+
+`compute_asset_diversity_features(df, account_col="account_id", asset_col="asset", snapshot_time=...)`
+groups a transaction table by account and emits two v1-schema feature rows
+per account: `unique_asset_count` (the number of distinct normalized asset
+identifiers the account interacted with) and `asset_entropy` (the Shannon
+entropy, in bits, of the account's interaction distribution across those
+assets). Asset identifiers are expected in the normalized form produced by
+the ingestion normalizer, for example `"native"` or `"CODE:ISSUER"`.
+
+An account that only ever interacted with one asset has `asset_entropy`
+exactly `0.0`. `unique_asset_count` and `asset_entropy` are computed from the
+same per-account asset interaction counts, so both rows for an account are
+always produced together. An empty input returns an empty table with the
+four schema columns. Missing required columns or null values in `account_col`
+or `asset_col` raise `ValueError`. Unlike `compute_transaction_frequency`,
+there is no trailing time window: diversity is computed over the full set of
+rows passed in for each account, and `snapshot_time` only sets the timestamp
+recorded on the output rows (defaulting to the current UTC time).
+
+```python
+import pandas as pd
+
+from astroml.features import compute_asset_diversity_features
+
+df = pd.DataFrame(
+    {
+        "account_id": ["a1", "a1", "a2"],
+        "asset": ["native", "USDC:GISSUER", "native"],
+    }
+)
+features = compute_asset_diversity_features(df, snapshot_time="2024-01-08")
+```
+
+This path also uses in-memory pandas data and does not require PostgreSQL,
+Redis, or any other optional service.
+
+### Accounts with no observed transactions
+
+By default, an account with no rows in the input table is simply absent from
+the output, the same convention `compute_transaction_frequency` uses for
+accounts with no transactions in the configured window. Pass an explicit
+`known_accounts` (any iterable of account identifiers) to make that behavior
+explicit for a caller that needs a feature row for every account it tracks,
+regardless of transaction history: accounts in `known_accounts` with no
+matching rows in `df` are included with `unique_asset_count = 0.0` and
+`asset_entropy = 0.0`, instead of being silently dropped. Accounts that do
+appear in `df` are unaffected by `known_accounts` and keep their computed
+values; listing them in `known_accounts` is a no-op. This also holds for a
+completely empty `df`, as long as `known_accounts` is non-empty.
+
 ## Startup model loading
 
 Set `MODEL_ARTIFACT_PATH` to a trusted local model artifact to load it once

@@ -428,7 +428,7 @@ def _resolve_snapshot_time(
 
 def compute_transaction_frequency(
     df: pd.DataFrame,
-    window: str | Real | pd.Timedelta = "7d",
+    window: str | Real | pd.Timedelta | None = None,
     *,
     snapshot_time: str | pd.Timestamp | None = None,
     as_of: str | pd.Timestamp | None = None,
@@ -482,12 +482,14 @@ def compute_transaction_frequency(
         >>> round(float(result["feature_value"].iloc[0]), 6)
         0.285714
     """
-    if window_days is not None and window != "7d":
+    if window_days is not None and window is not None:
         raise ValueError("provide either window or window_days, not both")
     if as_of is not None and snapshot_time is not None:
         raise ValueError("provide either snapshot_time or as_of, not both")
 
-    selected_window: str | Real | pd.Timedelta = window_days if window_days is not None else window
+    selected_window: str | Real | pd.Timedelta = (
+        window_days if window_days is not None else ("7d" if window is None else window)
+    )
     seconds = _window_to_seconds(selected_window)
 
     working_df = df.copy()

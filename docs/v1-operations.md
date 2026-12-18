@@ -31,7 +31,8 @@ paths pass validation. Invalid paths fail before the source file is modified.
 The required v1 account feature table has exactly four columns:
 `account_id` (non-null string), `feature_name` (non-null string),
 `feature_value` (non-null float), and `timestamp` (non-null datetime). The
-supported feature name is `transaction_frequency`. Validate a table with
+supported feature names are `transaction_frequency`,
+`incoming_transaction_count`, and `outgoing_transaction_count`. Validate a table with
 `validate_dataframe(df, "v1_account_feature")`.
 
 `compute_transaction_frequency(df, window="7d", snapshot_time=...)` returns
@@ -66,6 +67,33 @@ features = compute_transaction_frequency(df, "7d", snapshot_time="2024-01-08")
 
 This path uses in-memory pandas data and does not require PostgreSQL, Redis,
 or any other optional service.
+
+`compute_incoming_outgoing_transaction_counts(df, window="7d",
+snapshot_time=...)` accepts transaction columns `source_account`,
+`destination_account`, and `timestamp`. It returns both directional counts
+for every account involved in a transaction in the inclusive trailing window.
+The counts are non-negative floats to match the v1 feature table schema;
+accounts with no transactions in the window are omitted, while accounts with
+transactions in only one direction receive zero for the other. Self-transfers
+count once as incoming and once as outgoing. Results are ordered by account and
+feature name, and transactions after `snapshot_time` are ignored. The same
+window formats and `as_of`/`window_days` aliases as
+`compute_transaction_frequency` are supported.
+An empty input requires an explicit `snapshot_time` and returns an empty table
+with the v1 columns.
+
+```python
+from astroml.features import compute_incoming_outgoing_transaction_counts
+
+counts = compute_incoming_outgoing_transaction_counts(
+    transactions,
+    window="7d",
+    snapshot_time="2024-01-08",
+)
+```
+
+Like the frequency computation, this uses in-memory pandas data and requires no
+database, Redis, or other optional service.
 
 ## Startup model loading
 

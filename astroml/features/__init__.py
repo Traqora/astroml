@@ -87,7 +87,10 @@ from .feature_versioning import (
     compute_feature_hash,
     create_version_manager,
 )
-from .frequency import compute_transaction_frequency
+from .frequency import (
+    compute_incoming_outgoing_transaction_counts,
+    compute_transaction_frequency,
+)
 
 # LLM Feature Store components
 from .llm_features import (
@@ -103,6 +106,8 @@ from .schema_validation import (
     V1_ACCOUNT_FEATURE_COLUMNS,
     V1_ACCOUNT_FEATURE_NAMES,
     V1_ACCOUNT_FEATURE_SCHEMA,
+    V1_INCOMING_TRANSACTION_COUNT_FEATURE,
+    V1_OUTGOING_TRANSACTION_COUNT_FEATURE,
     V1_TRANSACTION_FREQUENCY_FEATURE,
     validate_dataframe,
 )
@@ -158,10 +163,13 @@ __all__ = [
     "create_computation_engine",
     "compute_feature",
     "compute_transaction_frequency",
+    "compute_incoming_outgoing_transaction_counts",
     "validate_dataframe",
     "V1_ACCOUNT_FEATURE_COLUMNS",
     "V1_ACCOUNT_FEATURE_NAMES",
     "V1_ACCOUNT_FEATURE_SCHEMA",
+    "V1_INCOMING_TRANSACTION_COUNT_FEATURE",
+    "V1_OUTGOING_TRANSACTION_COUNT_FEATURE",
     "V1_TRANSACTION_FREQUENCY_FEATURE",
     # Feature transformations
     "FeatureTransformer",

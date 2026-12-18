@@ -164,6 +164,39 @@ def test_rewrite_replaces_values_and_is_visible_to_cached_reads(store):
 
 
 # --------------------------------------------------------------------------- #
+# Source snapshot lineage for every stored feature batch                       #
+# --------------------------------------------------------------------------- #
+
+
+def test_store_feature_records_source_snapshot(store):
+    store.store_feature(
+        "score",
+        _values(1.0),
+        validate_schema=False,
+        source_snapshot="snapshot-2024-01-08",
+    )
+
+    batches = store.storage.get_feature_batches("score_v1")
+
+    assert len(batches) == 1
+    assert batches[0]["source_snapshot"] == "snapshot-2024-01-08"
+    assert batches[0]["row_count"] == 1
+    assert store.storage.get_feature_source_snapshot("score_v1") == "snapshot-2024-01-08"
+
+
+def test_store_feature_rejects_empty_source_snapshot(store):
+    with pytest.raises(ValueError, match="source_snapshot must not be empty"):
+        store.store_feature(
+            "score",
+            _values(1.0),
+            validate_schema=False,
+            source_snapshot="",
+        )
+
+    assert store.storage.get_feature_batches("score_v1") == []
+
+
+# --------------------------------------------------------------------------- #
 # Rule 6: online values expire after their TTL                                 #
 # --------------------------------------------------------------------------- #
 

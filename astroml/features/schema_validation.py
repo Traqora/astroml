@@ -198,9 +198,15 @@ class ColumnSchema:
         dtype_map = {
             "int": ["int64", "int32", "int16", "int8", "uint64", "uint32", "uint16", "uint8"],
             "float": ["float64", "float32"],
-            "str": ["object", "string"],
+            "str": ["object", "string", "str"],
             "bool": ["bool"],
-            "datetime": ["datetime64[ns]", "datetime64[ns, UTC]"],
+            "datetime": [
+                "datetime64[ns]",
+                "datetime64[us]",
+                "datetime64[ms]",
+                "datetime64[s]",
+                "datetime64[ns, UTC]",
+            ],
         }
 
         if self.dtype in dtype_map:
@@ -299,12 +305,23 @@ V1_ACCOUNT_FEATURE_COLUMNS = (
     "timestamp",
 )
 V1_TRANSACTION_FREQUENCY_FEATURE = "transaction_frequency"
-V1_ACCOUNT_FEATURE_NAMES = (V1_TRANSACTION_FREQUENCY_FEATURE,)
+V1_INCOMING_TRANSACTION_COUNT_FEATURE = "incoming_transaction_count"
+V1_OUTGOING_TRANSACTION_COUNT_FEATURE = "outgoing_transaction_count"
+V1_ACCOUNT_FEATURE_NAMES = (
+    V1_TRANSACTION_FREQUENCY_FEATURE,
+    V1_INCOMING_TRANSACTION_COUNT_FEATURE,
+    V1_OUTGOING_TRANSACTION_COUNT_FEATURE,
+)
 V1_ACCOUNT_FEATURE_SCHEMA = DataFrameSchema(
     name="v1_account_feature",
     columns=[
         ColumnSchema(name="account_id", dtype="str", nullable=False),
-        ColumnSchema(name="feature_name", dtype="str", nullable=False),
+        ColumnSchema(
+            name="feature_name",
+            dtype="str",
+            nullable=False,
+            allowed_values=set(V1_ACCOUNT_FEATURE_NAMES),
+        ),
         ColumnSchema(name="feature_value", dtype="float", nullable=False),
         ColumnSchema(name="timestamp", dtype="datetime", nullable=False),
     ],

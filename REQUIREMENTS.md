@@ -36,10 +36,7 @@ The everything-on-board file. Pulls the full GPU `torch` wheel,
 fastparquet, networkx, click, rich), visualization (matplotlib, seaborn),
 notebooks, and dev tooling (pytest + black + flake8 + mypy + ruff).
 
-Use this on GPU CI runners and developer machines that build dashboards or
-notebooks. This is what `Dockerfile`'s `base` and GPU-training stages
-install — kept unchanged content-wise by the purpose-file split below so
-existing builds don't break.
+Use this on GPU CI runners and developer machines that build dashboards or notebooks. It contains the same dependencies installed by the `Dockerfile`'s `base` and GPU-training stages, preserving compatibility with existing builds after the purpose-specific file split.
 
 ### `requirements-cpu.txt` — CPU-only training stack
 Same shape as `requirements.txt` but resolves torch against the **CPU-only**

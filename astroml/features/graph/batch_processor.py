@@ -22,6 +22,8 @@ import numpy as np
 import pandas as pd
 from scipy.sparse import csr_matrix
 
+from .edge_types import InvalidIndexMappingError
+
 logger = logging.getLogger(__name__)
 
 # Default batch size for processing edges (10,000 edges per batch)
@@ -79,10 +81,31 @@ def batch_edges(
         yield batch
 
 
+def validate_node_index(node_index: dict[str, int]) -> None:
+    """Raise unless ``node_index`` is a bijection onto ``0 .. n-1``.
+
+    A matrix row is addressed by the mapped value, so duplicate, negative or
+    gapped values either collide two nodes or leave unreachable rows.
+
+    Raises:
+        InvalidIndexMappingError: The mapping is not contiguous and unique.
+    """
+    values = list(node_index.values())
+    if len(set(values)) != len(values):
+        raise InvalidIndexMappingError("node_index values must be unique")
+    expected = set(range(len(values)))
+    if set(values) != expected:
+        raise InvalidIndexMappingError(
+            f"node_index values must be exactly 0..{len(values) - 1}, "
+            f"got {sorted(values)}"
+        )
+
+
 def build_adjacency_matrix_sparse(
     edges: Iterable[dict[str, Any]],
     node_index: dict[str, int] | None = None,
     directed: bool = True,
+    strict: bool = True,
 ) -> tuple[csr_matrix, dict[str, int]]:
     """Build sparse adjacency matrix from edges.
 
@@ -91,11 +114,19 @@ def build_adjacency_matrix_sparse(
     Args:
         edges: Iterable of edge dictionaries with 'src' and 'dst' keys
         node_index: Optional mapping from node IDs to matrix indices.
-                    If None, built from edges.
+                    If None, built from edges. When provided it must be a
+                    bijection onto ``0 .. n-1``.
         directed: Whether the graph is directed
+        strict: When True (default) an edge whose endpoint is missing from
+            ``node_index`` raises instead of being silently dropped. Pass
+            False to keep the old filtering behaviour deliberately.
 
     Returns:
         Tuple of (sparse adjacency matrix, node index mapping)
+
+    Raises:
+        InvalidIndexMappingError: ``node_index`` is inconsistent, or
+            ``strict`` and an edge references a node outside it.
     """
     # Build node index if not provided
     if node_index is None:
@@ -109,6 +140,8 @@ def build_adjacency_matrix_sparse(
                 nodes.add(dst)
         node_list = sorted(nodes)
         node_index = {node: i for i, node in enumerate(node_list)}
+
+    validate_node_index(node_index)
 
     n_nodes = len(node_index)
     if n_nodes == 0:
@@ -124,16 +157,22 @@ def build_adjacency_matrix_sparse(
         dst = edge.get("dst")
         weight = edge.get("amount", 1.0)
 
-        if src in node_index and dst in node_index:
-            row_indices.append(node_index[src])
-            col_indices.append(node_index[dst])
-            data.append(weight)
+        if src not in node_index or dst not in node_index:
+            if strict:
+                raise InvalidIndexMappingError(
+                    f"edge endpoint is not in node_index: src={src!r}, dst={dst!r}"
+                )
+            continue
 
-            if not directed:
-                # Add reverse edge for undirected graphs
-                row_indices.append(node_index[dst])
-                col_indices.append(node_index[src])
-                data.append(weight)
+        row_indices.append(node_index[src])
+        col_indices.append(node_index[dst])
+        data.append(weight)
+
+        if not directed:
+            # Add reverse edge for undirected graphs
+            row_indices.append(node_index[dst])
+            col_indices.append(node_index[src])
+            data.append(weight)
 
     # Create sparse adjacency matrix
     adj_matrix = csr_matrix(

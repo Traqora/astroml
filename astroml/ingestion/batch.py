@@ -3,6 +3,23 @@
 Provides batch accumulation and chunked persistence of ORM models
 to reduce database round-trips during high-throughput ingestion.
 
+Transaction boundaries (issue #1141)
+------------------------------------
+A batch is not one transaction, and pretending it is either loses work or
+commits work that failed:
+
+* One **flush** is one transaction: every model in the chunk is merged and
+  committed together. ``chunk_size`` therefore sets the commit cadence, and
+  chunks that already committed stay durable.
+* A failing chunk is rolled back as a whole. The exception propagates; the
+  session is never left in a failed transaction.
+* Models buffered but not yet flushed when the surrounding block raises are
+  **discarded**, not committed on the way out. ``chunked_merge`` used to
+  flush them from its ``finally`` block, so an error in the caller's loop
+  still wrote the rest of the buffer.
+* ``batch_upsert`` is the one-shot form: it returns only after every chunk
+  committed, or raises after rolling back the failed one.
+
 Key components:
 - BatchBuffer: Accumulates models and flushes in configurable chunks
 - chunked_merge: Context manager for chunked merge + commit cycles
@@ -10,8 +27,6 @@ Key components:
 """
 
 from __future__ import annotations
-
-from astroml.utils.exceptions import AstroMLError
 
 import logging
 import time
@@ -26,7 +41,6 @@ from astroml.ingestion.metrics import (
     BATCH_FLUSH_DURATION,
     BATCH_FLUSH_TOTAL,
 )
-from astroml.utils.exceptions import AstroMLError
 
 logger = logging.getLogger("astroml.ingestion.batch")
 
@@ -111,14 +125,35 @@ class BatchBuffer:
                 self._total_flushed,
                 self._flush_count,
             )
-        except AstroMLError:
-            self._session.rollback()
+        except Exception:
+            # Any failure -- not only AstroMLError -- leaves the session in a
+            # failed transaction; roll it back so the next caller does not
+            # inherit it.
+            self._rollback_quietly()
             BATCH_FLUSH_TOTAL.labels(status="error").inc()
             logger.exception("Batch flush failed after %d models", len(self._buffer))
             raise
         finally:
             self._buffer.clear()
             BATCH_BUFFER_SIZE.set(0)
+
+    def _rollback_quietly(self) -> None:
+        """Roll back without masking the error that triggered the rollback."""
+        try:
+            self._session.rollback()
+        except Exception:  # pragma: no cover - defensive; rollback rarely fails
+            logger.exception("Batch rollback failed")
+
+    def abort(self) -> None:
+        """Discard buffered models and roll back the open transaction.
+
+        The boundary on the error path: nothing buffered is flushed, and any
+        uncommitted work in the session is rolled back. Already committed
+        chunks are unaffected.
+        """
+        self._rollback_quietly()
+        self._buffer.clear()
+        BATCH_BUFFER_SIZE.set(0)
 
     def _merge_one(self, model: object) -> None:
         """Route one buffered model through the upsert that fits its key.
@@ -167,10 +202,7 @@ class BatchBuffer:
         if exc_type is None:
             self.close()
         else:
-            try:
-                self._session.rollback()
-            except AstroMLError:
-                logger.exception("Rollback on exit failed")
+            self.abort()
 
 
 @contextmanager
@@ -190,6 +222,10 @@ def chunked_merge(
     Yields:
         BatchBuffer instance.
 
+    On success the remaining buffer is flushed (one final commit).  On an
+    exception the buffer is discarded and the session rolled back -- it is
+    never flushed from the error path.
+
     Example:
         with chunked_merge(session, chunk_size=50) as buf:
             for record in records:
@@ -198,7 +234,10 @@ def chunked_merge(
     buf = BatchBuffer(session, chunk_size=chunk_size)
     try:
         yield buf
-    finally:
+    except BaseException:
+        buf.abort()
+        raise
+    else:
         buf.close()
 
 

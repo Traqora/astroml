@@ -49,6 +49,94 @@ class UnknownEdgeTypeError(KeyError):
     """Raised when encoding an edge whose type is not in the vocabulary."""
 
 
+class InvalidIndexMappingError(ValueError):
+    """Raised when a node index and an edge index do not describe one graph.
+
+    ``edge_index`` rows address ``nodes`` by position. If an endpoint is out
+    of range, the two rows disagree in length, a node id is repeated, or an
+    ``edge_type`` falls outside the vocabulary, the tensors built from the
+    mapping silently address the wrong node -- so construction is rejected
+    instead.
+    """
+
+
+def validate_index_mapping(
+    nodes: Sequence[str],
+    edge_index: tuple[Sequence[int], Sequence[int]],
+    *,
+    edge_type: Sequence[int] | None = None,
+    num_relations: int | None = None,
+) -> None:
+    """Raise :class:`InvalidIndexMappingError` unless the mapping is coherent.
+
+    Checks:
+
+    * node ids are unique (a repeated id means two rows share one embedding);
+    * ``edge_index`` has exactly two rows of equal length;
+    * every endpoint is a non-negative integer below ``len(nodes)``;
+    * when ``edge_type`` is given it has one entry per edge and every value
+      is in ``[0, num_relations)``.
+
+    Args:
+        nodes: Node ids addressed by the edge index.
+        edge_index: ``(sources, destinations)`` as integer row indices.
+        edge_type: Optional relation id per edge.
+        num_relations: Size of the relation vocabulary, required with
+            ``edge_type``.
+
+    Raises:
+        InvalidIndexMappingError: The mapping is inconsistent.
+    """
+    node_list = list(nodes)
+    if len(set(node_list)) != len(node_list):
+        raise InvalidIndexMappingError("node ids must be unique")
+
+    if len(edge_index) != 2:
+        raise InvalidIndexMappingError(
+            f"edge_index must have exactly two rows, got {len(edge_index)}"
+        )
+    sources, destinations = list(edge_index[0]), list(edge_index[1])
+    if len(sources) != len(destinations):
+        raise InvalidIndexMappingError(
+            "edge_index rows must have equal length "
+            f"(got {len(sources)} sources and {len(destinations)} destinations)"
+        )
+
+    n_nodes = len(node_list)
+    for name, indices in (("source", sources), ("destination", destinations)):
+        for position, value in enumerate(indices):
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise InvalidIndexMappingError(
+                    f"{name} index at edge {position} is not an integer: {value!r}"
+                )
+            if not 0 <= value < n_nodes:
+                raise InvalidIndexMappingError(
+                    f"{name} index {value} at edge {position} is outside "
+                    f"[0, {n_nodes})"
+                )
+
+    if edge_type is None:
+        return
+    if num_relations is None:
+        raise InvalidIndexMappingError("num_relations is required when edge_type is given")
+    relation_ids = list(edge_type)
+    if len(relation_ids) != len(sources):
+        raise InvalidIndexMappingError(
+            "edge_type must have one entry per edge "
+            f"(got {len(relation_ids)} for {len(sources)} edges)"
+        )
+    for position, relation in enumerate(relation_ids):
+        if isinstance(relation, bool) or not isinstance(relation, int):
+            raise InvalidIndexMappingError(
+                f"edge_type at edge {position} is not an integer: {relation!r}"
+            )
+        if not 0 <= relation < num_relations:
+            raise InvalidIndexMappingError(
+                f"edge_type {relation} at edge {position} is outside "
+                f"[0, {num_relations})"
+            )
+
+
 @dataclass(frozen=True)
 class EdgeTypeSpec:
     """Which edge fields make up the type key.
@@ -247,12 +335,24 @@ class EdgeTypeVocabulary:
 
 @dataclass(frozen=True)
 class TypedEdgeIndex:
-    """An ``edge_index``/``edge_type`` pair plus the vocabulary behind it."""
+    """An ``edge_index``/``edge_type`` pair plus the vocabulary behind it.
+
+    Construction validates the mapping (see :func:`validate_index_mapping`),
+    so an object of this type is always internally consistent.
+    """
 
     nodes: tuple[str, ...]
     edge_index: tuple[tuple[int, ...], tuple[int, ...]]
     edge_type: tuple[int, ...]
     vocabulary: EdgeTypeVocabulary
+
+    def __post_init__(self) -> None:
+        validate_index_mapping(
+            self.nodes,
+            self.edge_index,
+            edge_type=self.edge_type,
+            num_relations=self.vocabulary.num_relations,
+        )
 
     @property
     def num_relations(self) -> int:
@@ -327,7 +427,9 @@ __all__ = [
     "UNKNOWN_TYPE",
     "EdgeTypeSpec",
     "EdgeTypeVocabulary",
+    "InvalidIndexMappingError",
     "TypedEdgeIndex",
     "UnknownEdgeTypeError",
     "build_typed_edge_index",
+    "validate_index_mapping",
 ]

@@ -12,6 +12,7 @@ Key components:
 - DatabaseConfig: Validated database configuration
 - get_engine: Cached SQLAlchemy engine
 - get_session: Session factory
+- session_scope: Context manager that commits/rolls back and always closes
 - load_database_config: YAML configuration loader
 - resolve_database_url: URL resolution with fallbacks
 - PageParams / Page: Standard pagination request/response envelope
@@ -28,6 +29,8 @@ from __future__ import annotations
 import logging
 import os
 import pathlib
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from functools import lru_cache
 from typing import TYPE_CHECKING, Generic, Sequence, TypeVar
 
@@ -283,6 +286,56 @@ def get_session_factory() -> sessionmaker[Session]:
 def get_session() -> Session:
     """Return a new SQLAlchemy session from the cached factory."""
     return get_session_factory()()
+
+
+def _rollback_quietly(session: Session) -> None:
+    """Roll back without masking the exception that triggered the rollback."""
+    try:
+        session.rollback()
+    except Exception:  # pragma: no cover - defensive; rollback rarely fails
+        logger.exception("Database rollback failed")
+
+
+@contextmanager
+def session_scope(
+    session_factory: Callable[[], Session] | None = None,
+) -> Iterator[Session]:
+    """Yield a session and guarantee it is committed, rolled back and closed.
+
+    The boundary is explicit rather than left to callers:
+
+    * the block completed -> ``commit()``;
+    * the block raised -> ``rollback()``, then the exception propagates;
+    * a failing ``commit()`` -> ``rollback()`` as well;
+    * in every case -> ``close()``.
+
+    ``close()`` runs even when rollback itself fails, so a broken connection
+    cannot leak the session. Already committed work is unaffected by a later
+    rollback.
+
+    Args:
+        session_factory: How to build the session. Defaults to
+            :func:`get_session`; tests (and callers with an engine of their
+            own) can pass another factory.
+
+    Yields:
+        A fresh SQLAlchemy session.
+    """
+    factory = session_factory or get_session
+    session = factory()
+    try:
+        yield session
+    except BaseException:
+        _rollback_quietly(session)
+        raise
+    else:
+        try:
+            session.commit()
+        except BaseException:
+            _rollback_quietly(session)
+            raise
+    finally:
+        session.close()
 
 
 def get_pool_stats() -> PoolStats:

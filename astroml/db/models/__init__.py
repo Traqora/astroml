@@ -63,7 +63,10 @@ class Transaction(Base):
     operations: Mapped[list[Operation]] = relationship(back_populates="transaction")
     __table_args__ = (
         Index("ix_transactions_source_account_created_at", "source_account", "created_at"),
-        Index("ix_transactions_ledger_sequence", "ledger_sequence"),
+        # Issue #1140 -- ledger-range reads filter on ledger_sequence and
+        # order by created_at; one index serves both halves and replaces the
+        # single-column ledger_sequence index.
+        Index("ix_transactions_ledger_sequence_created_at", "ledger_sequence", "created_at"),
     )
 
 
@@ -365,8 +368,11 @@ class ProcessedLedger(Base):
     error_message: Mapped[Optional[str]] = mapped_column(Text)
     num_operations: Mapped[Optional[int]] = mapped_column(Integer)
     num_transactions: Mapped[Optional[int]] = mapped_column(Integer)
-    __table_args__ = (Index("ix_processed_ledgers_ledger_sequence", "ledger_sequence"), Index(
-        "ix_processed_ledgers_status", "status"), Index("ix_processed_ledgers_source", "source"))
+    __table_args__ = (Index("ix_processed_ledgers_ledger_sequence", "ledger_sequence"),
+        Index("ix_processed_ledgers_source", "source"),
+        # Issue #1140 -- status-filtered resume reads are ordered by ledger;
+        # this replaces the single-column status index.
+        Index("ix_processed_ledgers_status_ledger_sequence", "status", "ledger_sequence"))
 
 
 # Backward-compatible alias: code that imports `Model` from astroml.db.schema

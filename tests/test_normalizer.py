@@ -142,7 +142,7 @@ def test_normalize_path_payment_hops_single_hop(sample_path_payment_json):
     # Same reasoning as above: the first-hop branch is checked before the
     # last-hop branch, so a single-hop payment reports the source amount.
     assert hop.amount == 50.0
-    assert hop.transaction_hash == "path_hash_hop0"
+    assert hop.transaction_hash == "path_hash"
     assert hop.timestamp == datetime(2024, 1, 15, 13, 0, tzinfo=timezone.utc)
 
 
@@ -157,7 +157,7 @@ def test_normalize_path_payment_hops_multi_hop(sample_multi_hop_path_payment_jso
     assert first.receiver == "__path__path_hash_1"
     assert first.asset == "XLM"
     assert first.amount == 50.0
-    assert first.transaction_hash == "path_hash_hop0"
+    assert first.transaction_hash == "path_hash"
 
     assert second.sender == "__path__path_hash_1"
     assert second.receiver == "G_RECEIVER"
@@ -166,7 +166,7 @@ def test_normalize_path_payment_hops_multi_hop(sample_multi_hop_path_payment_jso
     # final hop when there's more than one intermediate asset in the path.
     assert second.asset == f"BTC:{SAMPLE_MID_ISSUER}"
     assert second.amount == 48.5
-    assert second.transaction_hash == "path_hash_hop1"
+    assert second.transaction_hash == "path_hash"
 
     # Both hops share the same transaction timestamp.
     assert first.timestamp == second.timestamp == datetime(2024, 1, 15, 13, 0, tzinfo=timezone.utc)

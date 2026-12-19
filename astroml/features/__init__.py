@@ -28,6 +28,7 @@ Dependencies:
 """
 
 from . import (
+    asset_diversity,
     embedding_features,
     frequency,
     graph_validation,
@@ -36,6 +37,7 @@ from . import (
     llm_generators,
     memo,
     pipeline_structural_importance,
+    schema_validation,
     scoring_features,
     structural_importance,
 )
@@ -86,6 +88,12 @@ from .feature_versioning import (
     compute_feature_hash,
     create_version_manager,
 )
+from .asset_diversity import (
+    V1_ASSET_DIVERSITY_FEATURE_NAMES,
+    compute_asset_diversity,
+    compute_asset_diversity_features,
+)
+from .frequency import compute_transaction_frequency
 
 # LLM Feature Store components
 from .llm_features import (
@@ -97,6 +105,13 @@ from .llm_features import (
 )
 from .llm_generators import GeneratedLLMFeature, LLMFeatureGenerator
 from .pipeline import LLMFeaturePipeline, PipelineConfig
+from .schema_validation import (
+    V1_ACCOUNT_FEATURE_COLUMNS,
+    V1_ACCOUNT_FEATURE_NAMES,
+    V1_ACCOUNT_FEATURE_SCHEMA,
+    V1_TRANSACTION_FREQUENCY_FEATURE,
+    validate_dataframe,
+)
 from .scoring_features import (
     ExplanationConfidenceComputer,
     FraudProbabilityComputer,
@@ -109,6 +124,7 @@ __all__ = [
     "memo",
     "graph_validation",
     "frequency",
+    "schema_validation",
     "structural_importance",
     "pipeline_structural_importance",
     # LLM feature modules
@@ -147,6 +163,15 @@ __all__ = [
     "BaseFeatureComputer",
     "create_computation_engine",
     "compute_feature",
+    "compute_transaction_frequency",
+    "compute_asset_diversity",
+    "compute_asset_diversity_features",
+    "V1_ASSET_DIVERSITY_FEATURE_NAMES",
+    "validate_dataframe",
+    "V1_ACCOUNT_FEATURE_COLUMNS",
+    "V1_ACCOUNT_FEATURE_NAMES",
+    "V1_ACCOUNT_FEATURE_SCHEMA",
+    "V1_TRANSACTION_FREQUENCY_FEATURE",
     # Feature transformations
     "FeatureTransformer",
     "TransformationType",

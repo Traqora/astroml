@@ -25,6 +25,7 @@ Key classes
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import random
 from collections.abc import Sequence
@@ -197,6 +198,7 @@ class LinkPredictionTask:
         self.context_ledgers = context_ledgers
         self.neg_sampling_ratio = neg_sampling_ratio
         self.device = device
+        self._seed = seed
         self._rng = random.Random(seed)
 
     # ------------------------------------------------------------------
@@ -262,11 +264,30 @@ class LinkPredictionTask:
     # Negative sampling
     # ------------------------------------------------------------------
 
+    def _rng_for_split(self, split: LedgerSplit) -> random.Random:
+        """Return the RNG used to sample negatives for *split*.
+
+        With a seed, the RNG is derived from the seed and the split's own edges.
+        The negatives for a split then do not depend on how many other splits
+        were sampled first, or in what order. Without a seed the shared RNG is
+        used, so results are not reproducible.
+        """
+        if self._seed is None:
+            return self._rng
+        contents = (
+            self._seed,
+            sorted((e.src, e.dst, e.timestamp) for e in split.context_edges),
+            sorted((e.src, e.dst, e.timestamp) for e in split.future_edges),
+        )
+        digest = hashlib.sha256(repr(contents).encode("utf-8")).hexdigest()
+        return random.Random(digest)
+
     def sample_negatives(self, split: LedgerSplit) -> torch.Tensor:
         """Sample negative edges for *split*.
 
         Returns a ``[2, E_neg]`` LongTensor of (src, dst) pairs that do not
-        appear in ``split.future_edges``.
+        appear in ``split.future_edges``. With a ``seed`` set on the task, the
+        result for a given split is the same on every run.
         """
         n_pos = max(1, len(split.future_edges))
         n_neg = max(1, int(n_pos * self.neg_sampling_ratio))
@@ -280,7 +301,7 @@ class LinkPredictionTask:
             num_nodes=split.num_nodes,
             positive_set=pos_set,
             num_samples=n_neg,
-            rng=self._rng,
+            rng=self._rng_for_split(split),
         )
 
         if not neg_pairs:
@@ -419,5 +440,3 @@ class LinkPredictionTask:
         metrics["avg_precision"] = float(average_precision_score(labels, scores))
 
         return metrics
-
-

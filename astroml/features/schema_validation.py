@@ -292,6 +292,25 @@ ACCOUNT_FEATURE_SCHEMA = DataFrameSchema(
     min_rows=1,
 )
 
+V1_ACCOUNT_FEATURE_COLUMNS = (
+    "account_id",
+    "feature_name",
+    "feature_value",
+    "timestamp",
+)
+V1_TRANSACTION_FREQUENCY_FEATURE = "transaction_frequency"
+V1_ACCOUNT_FEATURE_NAMES = (V1_TRANSACTION_FREQUENCY_FEATURE,)
+V1_ACCOUNT_FEATURE_SCHEMA = DataFrameSchema(
+    name="v1_account_feature",
+    columns=[
+        ColumnSchema(name="account_id", dtype="str", nullable=False),
+        ColumnSchema(name="feature_name", dtype="str", nullable=False),
+        ColumnSchema(name="feature_value", dtype="float", nullable=False),
+        ColumnSchema(name="timestamp", dtype="datetime", nullable=False),
+    ],
+    min_rows=0,
+)
+
 
 def validate_dataframe(
     df: pd.DataFrame,
@@ -314,6 +333,7 @@ def validate_dataframe(
             "feature_value": FEATURE_VALUE_SCHEMA,
             "transaction": TRANSACTION_SCHEMA,
             "account_feature": ACCOUNT_FEATURE_SCHEMA,
+            "v1_account_feature": V1_ACCOUNT_FEATURE_SCHEMA,
         }
         if schema not in schema_map:
             raise ValueError(f"Unknown schema name: {schema}")

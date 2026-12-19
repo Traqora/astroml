@@ -1,0 +1,50 @@
+{
+  "operation_type": "path_payment_strict_send",
+  "expand_hops": true,
+  "operation": {
+    "id": "4303557246976",
+    "type": "path_payment_strict_send",
+    "source_account": "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "to": "GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+    "source_asset_type": "native",
+    "source_amount": "50.0",
+    "asset_type": "credit_alphanum4",
+    "asset_code": "USDC",
+    "asset_issuer": "GIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII",
+    "destination_amount": "48.5",
+    "amount": "48.5",
+    "path": [
+      {
+        "asset_type": "credit_alphanum4",
+        "asset_code": "BTC",
+        "asset_issuer": "GMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMM"
+      }
+    ],
+    "created_at": "2024-01-15T13:00:00Z",
+    "transaction_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+  },
+  "expected": [
+    {
+      "transaction_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "ledger_sequence": 1002,
+      "operation_id": 4303557246976,
+      "hop_index": 0,
+      "sender": "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "receiver": "__path__eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee_1",
+      "asset": "XLM",
+      "amount": 50.0,
+      "timestamp": "2024-01-15T13:00:00+00:00"
+    },
+    {
+      "transaction_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "ledger_sequence": 1002,
+      "operation_id": 4303557246976,
+      "hop_index": 1,
+      "sender": "__path__eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee_1",
+      "receiver": "GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+      "asset": "BTC:GMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMM",
+      "amount": 48.5,
+      "timestamp": "2024-01-15T13:00:00+00:00"
+    }
+  ]
+}

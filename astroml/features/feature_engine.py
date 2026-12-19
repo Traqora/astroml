@@ -476,6 +476,7 @@ class ComputationEngine:
         self._task_queue: list[ComputationTask] = []
         self._running_tasks: dict[str, ComputationTask] = {}
         self._completed_tasks: dict[str, ComputationTask] = {}
+        self._last_batch_failures: dict[str, str] = {}
         self._lock = threading.Lock()
         self._register_builtin_computers()
         self._discover_plugin_computers()
@@ -673,10 +674,18 @@ class ComputationEngine:
 
             logger.info(f"Completed task {task.task_id} for feature {task.feature_name}")
 
-        except AstroMLError as e:
+        except Exception as e:
+            # Deliberately broad (#1172): a computer can raise ValueError,
+            # TypeError, ImportError, etc. (see FrequencyFeatureComputer and
+            # friends below, and the "Computer not found" case above) — none
+            # of those are AstroMLError. Catching only AstroMLError here let
+            # one feature's ordinary validation failure escape this
+            # per-task boundary and crash the whole batch (run_tasks /
+            # compute_features_batch) instead of being recorded against its
+            # own feature_name.
             task.error = str(e)
             task.status = ComputationStatus.FAILED
-            logger.error(f"Task {task.task_id} failed: {e}")
+            logger.error(f"Task {task.task_id} for feature '{task.feature_name}' failed: {e}")
 
         finally:
             task.completed_at = datetime.utcnow()
@@ -710,8 +719,16 @@ class ComputationEngine:
                     try:
                         future.result()  # Wait for completion
                         self._completed_tasks[task.task_id] = task
-                    except AstroMLError as e:
-                        logger.error(f"Task execution error: {e}")
+                    except Exception as e:
+                        # Defense in depth: _execute_task already catches
+                        # Exception and records task.error/status itself, so
+                        # this only fires if something escapes that (#1172).
+                        task.error = task.error or str(e)
+                        task.status = ComputationStatus.FAILED
+                        logger.error(
+                            f"Task {task.task_id} for feature '{task.feature_name}' "
+                            f"execution error: {e}"
+                        )
                         self._completed_tasks[task.task_id] = task
         else:
             # Run tasks sequentially
@@ -822,7 +839,10 @@ class ComputationEngine:
             parallel: Whether to run in parallel
 
         Returns:
-            Dictionary of feature names to computed values
+            Dictionary of feature names to computed values. A feature that
+            failed to compute is omitted here; call :meth:`get_batch_failures`
+            immediately after this call to see which features failed and why,
+            keyed by feature name (#1172).
         """
         tasks = []
 
@@ -841,15 +861,48 @@ class ComputationEngine:
         completed_tasks = self.run_tasks(parallel=parallel)
 
         results = {}
+        failures: dict[str, str] = {}
         for task in tasks:
             if task.task_id in completed_tasks:
                 completed_task = completed_tasks[task.task_id]
                 if completed_task.status == ComputationStatus.COMPLETED:
                     results[task.feature_name] = completed_task.result
                 else:
-                    logger.error(f"Task {task.task_id} failed: {completed_task.error}")
+                    error_message = completed_task.error or "unknown error"
+                    failures[task.feature_name] = error_message
+                    logger.error(
+                        f"Feature '{task.feature_name}' computation failed "
+                        f"(task {task.task_id}): {error_message}"
+                    )
+            else:
+                failures[task.feature_name] = "task did not complete"
+                logger.error(
+                    f"Feature '{task.feature_name}' computation did not complete "
+                    f"(task {task.task_id})"
+                )
+
+        self._last_batch_failures = failures
+        if failures:
+            logger.error(
+                "Batch feature computation failed for %d of %d feature(s): %s",
+                len(failures),
+                len(tasks),
+                ", ".join(sorted(failures)),
+            )
 
         return results
+
+    def get_batch_failures(self) -> dict[str, str]:
+        """Return the failures from the most recent `compute_features_batch` call.
+
+        Returns:
+            Dict mapping feature name to its error message, for every
+            feature that failed or did not complete in the most recent
+            `compute_features_batch` call. Empty if that call had no
+            failures, or if `compute_features_batch` has not been called
+            on this engine instance yet (#1172).
+        """
+        return dict(self._last_batch_failures)
 
 
 # Decorator for feature computation functions

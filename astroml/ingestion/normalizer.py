@@ -43,6 +43,36 @@ from astroml.ingestion.parsers import (
 )
 from astroml.utils.exceptions import IngestionError
 
+#: Fields every Horizon operation payload must carry before normalization.
+#: Optional fields (``id``, destination, amount, asset metadata) are handled by
+#: their extractors instead of being required here.
+_REQUIRED_OPERATION_FIELDS: tuple[str, ...] = (
+    "type",
+    "source_account",
+    "created_at",
+    "transaction_hash",
+)
+
+
+def _require_operation_field(data: dict, field: str) -> Any:
+    """Return ``field`` or raise a descriptive :class:`IngestionError`.
+
+    Missing optional fields are handled by the individual extractors; this
+    guard only covers fields the normalized record cannot be built without.
+    """
+    value = data.get(field)
+    if value is None or (isinstance(value, str) and not value.strip()):
+        raise IngestionError(
+            f"Operation is missing required field {field!r}",
+            field=field,
+            operation_type=data.get("type"),
+        )
+    return value
+
+
+def _validated_operation_fields(data: dict) -> dict[str, Any]:
+    """Validate and return the required operation fields exactly once."""
+    return {field: _require_operation_field(data, field) for field in _REQUIRED_OPERATION_FIELDS}
 
 def _parse_identifier_int(value: Any, field_name: str) -> int | None:
     """Parse an optional non-negative integer identifier preserve its value."""
@@ -220,9 +250,16 @@ def normalize_operation(data: dict) -> NormalizedTransaction:
 
     For path payments use :func:`normalize_path_payment_hops` instead to
     get one record per hop.
+
+    Raises:
+        IngestionError: when a required operation field (type,
+            source_account, created_at, transaction_hash) is missing or blank.
+            Optional fields (operation id, destination, amount, asset) are
+            normalized explicitly to ``None``/``"UNKNOWN"`` instead.
     """
-    op_type = data["type"]
-    sender = data["source_account"]
+    fields = _validated_operation_fields(data)
+    op_type = fields["type"]
+    sender = fields["source_account"]
     receiver = _extract_destination(data, op_type)
 
     amount_str = _extract_amount(data)
@@ -230,6 +267,8 @@ def normalize_operation(data: dict) -> NormalizedTransaction:
 
     normalized_asset = extract_asset_string(data)
 
+    timestamp = _parse_datetime(fields["created_at"])
+    transaction_hash = fields["transaction_hash"]
     timestamp = _parse_datetime(data["created_at"])
     transaction_hash = _extract_transaction_hash(data)
     timestamp = _parse_created_at(data["created_at"])
@@ -258,14 +297,22 @@ def normalize_path_payment_hops(data: dict) -> list[NormalizedTransaction]:
 
     Falls back to a single record (via :func:`normalize_operation`) for
     non-path-payment types so callers can use this function uniformly.
+
+    Raises:
+        IngestionError: when a required operation field is missing or blank.
+            Validation happens before hop extraction so malformed payloads
+            never surface as raw ``KeyError``.
     """
-    if data.get("type") not in _PATH_PAYMENT_TYPES:
+    fields = _validated_operation_fields(data)
+    if fields["type"] not in _PATH_PAYMENT_TYPES:
         return [normalize_operation(data)]
 
     hops = extract_path_payment_hops(data)
     if not hops:
         return [normalize_operation(data)]
 
+    timestamp = _parse_datetime(fields["created_at"])
+    transaction_hash = fields["transaction_hash"]
     timestamp = _parse_datetime(data["created_at"])
     transaction_hash = _extract_transaction_hash(data)
     timestamp = _parse_created_at(data["created_at"])

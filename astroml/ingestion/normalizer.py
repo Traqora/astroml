@@ -43,6 +43,43 @@ from astroml.ingestion.parsers import (
 )
 from astroml.utils.exceptions import IngestionError
 
+
+def _parse_identifier_int(value: Any, field_name: str) -> int | None:
+    """Parse an optional non-negative integer identifier preserve its value."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise IngestionError(
+            f"Invalid {field_name}: expected a non-negative integer, got boolean",
+            field=field_name,
+            value=value,
+        )
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError) as exc:
+        raise IngestionError(
+            f"Invalid {field_name}: expected a non-negative integer, got {value!r}",
+            field=field_name,
+            value=value,
+        ) from exc
+    if parsed < 0:
+        raise IngestionError(
+            f"Invalid {field_name}: expected a non-negative integer, got {parsed}",
+            field=field_name,
+            value=value,
+        )
+    return parsed
+
+
+def _extract_transaction_hash(data: dict) -> str:
+    """Return the source transaction hash verbatim, rejecting empty values."""
+    transaction_hash = data["transaction_hash"]
+    if not isinstance(transaction_hash, str) or not transaction_hash.strip():
+        raise IngestionError(
+            f"Invalid transaction_hash: expected a non-empty string, got {transaction_hash!r}",
+            transaction_hash=transaction_hash,
+        )
+    return transaction_hash
 logger = logging.getLogger(__name__)
 
 
@@ -154,16 +191,28 @@ def _parse_created_at(value: str) -> datetime:
 def _natural_key(data: dict) -> tuple[int | None, int | None]:
     """Return ``(ledger_sequence, operation_id)`` for a raw operation payload.
 
-    Horizon's operation id is a toid, so the ledger is recovered from it rather
-    than read from a separate field.  Payloads with no id yield ``(None, None)``:
-    the row is then written without a natural key instead of being keyed on a
-    guess, which keeps the ingest path working for synthetic or partial input.
+    Source identifiers are preserved when the payload supplies them:
+
+    - ``operation_id`` comes from Horizon's ``id`` field.
+    - ``ledger_sequence`` prefers an explicit ``ledger_sequence`` field, then an
+      explicit ``ledger`` field. If neither is supplied, it is recovered from
+      Horizon's toid operation id (``ledger << 32 | ...``).
+
+    Payloads with no operation id still keep an explicit ledger; payloads with
+    neither yield ``(None, None)``: the row is then written without a natural
+    key instead of being keyed on a guess, which keeps the ingest path working
+    for synthetic or partial input.
     """
-    raw_id = data.get("id")
-    if raw_id is None:
-        return (None, None)
-    operation_id = int(raw_id)
-    return (ledger_sequence_from_operation_id(operation_id), operation_id)
+    operation_id = _parse_identifier_int(data.get("id"), "operation id")
+
+    explicit_ledger = data.get("ledger_sequence")
+    if explicit_ledger is None:
+        explicit_ledger = data.get("ledger")
+    ledger_sequence = _parse_identifier_int(explicit_ledger, "ledger sequence")
+
+    if ledger_sequence is None and operation_id is not None:
+        ledger_sequence = ledger_sequence_from_operation_id(operation_id)
+    return (ledger_sequence, operation_id)
 
 
 def normalize_operation(data: dict) -> NormalizedTransaction:
@@ -181,6 +230,8 @@ def normalize_operation(data: dict) -> NormalizedTransaction:
 
     normalized_asset = extract_asset_string(data)
 
+    timestamp = _parse_datetime(data["created_at"])
+    transaction_hash = _extract_transaction_hash(data)
     timestamp = _parse_created_at(data["created_at"])
     transaction_hash = data["transaction_hash"]
     ledger_sequence, operation_id = _natural_key(data)
@@ -215,6 +266,8 @@ def normalize_path_payment_hops(data: dict) -> list[NormalizedTransaction]:
     if not hops:
         return [normalize_operation(data)]
 
+    timestamp = _parse_datetime(data["created_at"])
+    transaction_hash = _extract_transaction_hash(data)
     timestamp = _parse_created_at(data["created_at"])
     transaction_hash = data["transaction_hash"]
     ledger_sequence, operation_id = _natural_key(data)
@@ -250,6 +303,9 @@ def snapshot_transaction(tx: NormalizedTransaction) -> dict[str, Any]:
     """
     return {
         "transaction_hash": tx.transaction_hash,
+        "ledger_sequence": tx.ledger_sequence,
+        "operation_id": tx.operation_id,
+        "hop_index": tx.hop_index,
         "sender": tx.sender,
         "receiver": tx.receiver,
         "asset": tx.asset,
@@ -291,6 +347,9 @@ def build_parser() -> argparse.ArgumentParser:
 def _to_record(tx: NormalizedTransaction) -> dict[str, Any]:
     return {
         "transaction_hash": tx.transaction_hash,
+        "ledger_sequence": tx.ledger_sequence,
+        "operation_id": tx.operation_id,
+        "hop_index": tx.hop_index,
         "sender": tx.sender,
         "receiver": tx.receiver,
         "asset": tx.asset,
@@ -299,8 +358,29 @@ def _to_record(tx: NormalizedTransaction) -> dict[str, Any]:
     }
 
 
+def _restore_optional_identifier(
+    data: dict[str, Any],
+    field_name: str,
+    *,
+    default: int | None = None,
+) -> int | None:
+    """Read an optional identifier from a snapshot/record, validating its type."""
+    value = data.get(field_name, default)
+    if value is None:
+        return default
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(
+            f"invalid {field_name}: expected a non-negative integer or null, got {value!r}"
+        )
+    return value
+
+
 def restore_transaction(snapshot: dict[str, Any]) -> NormalizedTransaction:
     """Rebuild a NormalizedTransaction from :func:`snapshot_transaction` output (issue #978).
+
+    Source identifiers (``ledger_sequence``, ``operation_id``, ``hop_index``)
+    are restored when present. Snapshots written before those fields existed
+    still restore, with the identifiers set to ``None`` (and ``hop_index`` 0).
 
     Args:
         snapshot: Snapshot dict containing every normalized field.
@@ -309,7 +389,8 @@ def restore_transaction(snapshot: dict[str, Any]) -> NormalizedTransaction:
         A new, unpersisted NormalizedTransaction.
 
     Raises:
-        ValueError: if a required field is missing or the timestamp is invalid.
+        ValueError: if a required field is missing, the timestamp or an
+            identifier is invalid.
     """
     missing = [f for f in _SNAPSHOT_FIELDS if f not in snapshot]
     if missing:
@@ -317,6 +398,9 @@ def restore_transaction(snapshot: dict[str, Any]) -> NormalizedTransaction:
     amount = snapshot["amount"]
     return NormalizedTransaction(
         transaction_hash=snapshot["transaction_hash"],
+        ledger_sequence=_restore_optional_identifier(snapshot, "ledger_sequence"),
+        operation_id=_restore_optional_identifier(snapshot, "operation_id"),
+        hop_index=_restore_optional_identifier(snapshot, "hop_index", default=0) or 0,
         sender=snapshot["sender"],
         receiver=snapshot["receiver"],
         asset=snapshot["asset"],
@@ -341,7 +425,8 @@ def restore_record(record: dict[str, Any]) -> NormalizedTransaction:
         A new, unpersisted NormalizedTransaction.
 
     Raises:
-        ValueError: if a field is missing or the timestamp is not ISO-8601.
+        ValueError: if a field is missing, an identifier is invalid, or the
+            timestamp is not ISO-8601.
     """
     missing = [f for f in _RECORD_FIELDS if f not in record]
     if missing:
@@ -349,6 +434,9 @@ def restore_record(record: dict[str, Any]) -> NormalizedTransaction:
     amount = record["amount"]
     return NormalizedTransaction(
         transaction_hash=record["transaction_hash"],
+        ledger_sequence=_restore_optional_identifier(record, "ledger_sequence"),
+        operation_id=_restore_optional_identifier(record, "operation_id"),
+        hop_index=_restore_optional_identifier(record, "hop_index", default=0) or 0,
         sender=record["sender"],
         receiver=record["receiver"],
         asset=record["asset"],

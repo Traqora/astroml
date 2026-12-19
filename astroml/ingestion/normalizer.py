@@ -26,6 +26,8 @@ import argparse
 import json
 import math
 import sys
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from collections.abc import Sequence
 from datetime import datetime, timezone
 import logging
@@ -33,6 +35,7 @@ import sys
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
+from decimal import Decimal
 from typing import Any
 
 from astroml.db.schema import NormalizedTransaction
@@ -48,6 +51,133 @@ from astroml.ingestion.parsers import (
 from astroml.utils.exceptions import IngestionError
 
 
+@dataclass(frozen=True)
+class NormalizedFieldSpec:
+    """Declarative contract for one field of a normalized transaction record.
+
+    The v1 normalizer emits :class:`~astroml.db.schema.NormalizedTransaction`
+    rows whose shape is fixed by this contract.  Keeping the definition next
+    to the normalizer (rather than only in the ORM model) makes the boundary
+    explicit for callers that consume normalized records as well as for the
+    normalizer itself.
+    """
+
+    name: str
+    kind: str
+    nullable: bool = False
+
+
+#: Account fields identify the two endpoints of the normalized transfer.
+#: ``sender`` is always present and non-empty; ``receiver`` is ``None`` when an
+#: operation has no destination (for example ``change_trust`` or ``set_options``).
+ACCOUNT_FIELDS: tuple[NormalizedFieldSpec, ...] = (
+    NormalizedFieldSpec("sender", "str"),
+    NormalizedFieldSpec("receiver", "str", nullable=True),
+)
+
+#: Transaction fields describe the on-chain operation that produced the
+#: normalized transfer.  ``ledger_sequence`` and ``operation_id`` are nullable
+#: only so synthetic/partial payloads without a Horizon operation id can still
+#: be normalized; every Horizon payload yields both.
+TRANSACTION_FIELDS: tuple[NormalizedFieldSpec, ...] = (
+    NormalizedFieldSpec("transaction_hash", "str"),
+    NormalizedFieldSpec("ledger_sequence", "int", nullable=True),
+    NormalizedFieldSpec("operation_id", "int", nullable=True),
+    NormalizedFieldSpec("hop_index", "int"),
+    NormalizedFieldSpec("asset", "str"),
+    NormalizedFieldSpec("amount", "float", nullable=True),
+    NormalizedFieldSpec("timestamp", "datetime"),
+)
+
+NORMALIZED_FIELDS: tuple[NormalizedFieldSpec, ...] = ACCOUNT_FIELDS + TRANSACTION_FIELDS
+NORMALIZED_FIELD_NAMES: tuple[str, ...] = tuple(spec.name for spec in NORMALIZED_FIELDS)
+
+
+def _field_failure(spec: NormalizedFieldSpec, value: Any) -> str | None:
+    """Return why ``value`` violates ``spec``, or ``None`` when it is valid."""
+    if value is None:
+        return None if spec.nullable else "must not be null"
+
+    if spec.kind == "str":
+        if not isinstance(value, str):
+            return f"expected a string, got {type(value).__name__}"
+        if not value.strip():
+            return "expected a non-empty string"
+        return None
+
+    if spec.kind == "int":
+        if isinstance(value, bool) or not isinstance(value, int):
+            return f"expected an integer, got {type(value).__name__}"
+        if value < 0:
+            return f"expected a non-negative integer, got {value}"
+        return None
+
+    if spec.kind == "float":
+        if isinstance(value, bool) or not isinstance(value, (int, float, Decimal)):
+            return f"expected a number, got {type(value).__name__}"
+        if not math.isfinite(float(value)):
+            return f"expected a finite number, got {value!r}"
+        return None
+
+    if spec.kind == "datetime":
+        if not isinstance(value, datetime):
+            return f"expected a datetime, got {type(value).__name__}"
+        if value.tzinfo is None or value.utcoffset() is None:
+            return "expected a timezone-aware datetime"
+        return None
+
+    raise ValueError(f"unknown field kind {spec.kind!r}")  # pragma: no cover - internal guard
+
+
+def _read_field(record: Any, name: str) -> tuple[bool, Any]:
+    """Read ``name`` from a mapping or object, reporting whether it exists."""
+    if isinstance(record, Mapping):
+        if name not in record:
+            return False, None
+        return True, record[name]
+    if not hasattr(record, name):
+        return False, None
+    return True, getattr(record, name)
+
+
+def validate_normalized_record(record: Any) -> dict[str, Any]:
+    """Validate a normalized record against the v1 field contract.
+
+    Args:
+        record: A :class:`NormalizedTransaction` or a mapping with the same
+            fields.
+
+    Returns:
+        The validated field values keyed by field name.
+
+    Raises:
+        IngestionError: if a required field is missing, a value has the wrong
+            type, or a non-nullable field is null.  The error message names
+            every offending field so callers can act on it without inspecting
+            the record again.
+    """
+    failures: dict[str, str] = {}
+    values: dict[str, Any] = {}
+
+    for spec in NORMALIZED_FIELDS:
+        present, value = _read_field(record, spec.name)
+        if not present:
+            failures[spec.name] = "missing required field"
+            continue
+        reason = _field_failure(spec, value)
+        if reason is not None:
+            failures[spec.name] = reason
+        else:
+            values[spec.name] = value
+
+    if failures:
+        detail = "; ".join(f"{name}: {reason}" for name, reason in failures.items())
+        raise IngestionError(
+            f"Invalid normalized transaction record ({detail})",
+            errors=failures,
+        )
+
+    return values
 def _normalize_timestamp(iso_string: str) -> datetime:
     """Parse a Horizon timestamp into a canonical UTC datetime.
 
@@ -305,7 +435,7 @@ def normalize_operation(data: dict) -> NormalizedTransaction:
     transaction_hash = data["transaction_hash"]
     ledger_sequence, operation_id = _natural_key(data)
 
-    return NormalizedTransaction(
+    record = NormalizedTransaction(
         transaction_hash=transaction_hash,
         ledger_sequence=ledger_sequence,
         operation_id=operation_id,
@@ -316,6 +446,8 @@ def normalize_operation(data: dict) -> NormalizedTransaction:
         amount=amount,
         timestamp=timestamp,
     )
+    validate_normalized_record(record)
+    return record
 
 
 def normalize_path_payment_hops(data: dict) -> list[NormalizedTransaction]:
@@ -350,7 +482,7 @@ def normalize_path_payment_hops(data: dict) -> list[NormalizedTransaction]:
     transaction_hash = data["transaction_hash"]
     ledger_sequence, operation_id = _natural_key(data)
 
-    return [
+    records = [
         NormalizedTransaction(
             transaction_hash=transaction_hash,
             ledger_sequence=ledger_sequence,
@@ -364,6 +496,9 @@ def normalize_path_payment_hops(data: dict) -> list[NormalizedTransaction]:
         )
         for hop in hops
     ]
+    for record in records:
+        validate_normalized_record(record)
+    return records
 
 
 _SNAPSHOT_FIELDS = ("transaction_hash", "sender", "receiver", "asset", "amount", "timestamp")

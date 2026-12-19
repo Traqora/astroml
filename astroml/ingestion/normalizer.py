@@ -28,6 +28,8 @@ import math
 import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from collections.abc import Sequence
+from datetime import datetime, timezone
 import logging
 import sys
 from collections.abc import Callable, Iterable, Sequence
@@ -176,6 +178,31 @@ def validate_normalized_record(record: Any) -> dict[str, Any]:
         )
 
     return values
+def _normalize_timestamp(iso_string: str) -> datetime:
+    """Parse a Horizon timestamp into a canonical UTC datetime.
+
+    Equivalent instants expressed with different offsets (``Z``, ``+00:00``,
+    ``+02:00``) or without an offset (treated as UTC) all normalize to the same
+    value, so downstream snapshots and JSON records are identical for the same
+    instant.
+    """
+    parsed = _parse_datetime(iso_string)
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _parse_amount(value: Any) -> float | None:
+    """Parse an amount deterministically, rejecting non-finite values."""
+    if value is None:
+        return None
+    try:
+        amount = float(value)
+    except (TypeError, ValueError) as exc:
+        raise IngestionError(f"Invalid amount: {value!r}", amount=value) from exc
+    if not math.isfinite(amount):
+        raise IngestionError(f"Invalid amount: expected a finite number, got {value!r}")
+    return amount
 #: Fields every Horizon operation payload must carry before normalization.
 #: Optional fields (``id``, destination, amount, asset metadata) are handled by
 #: their extractors instead of being required here.
@@ -395,11 +422,11 @@ def normalize_operation(data: dict) -> NormalizedTransaction:
     sender = fields["source_account"]
     receiver = _extract_destination(data, op_type)
 
-    amount_str = _extract_amount(data)
-    amount = float(amount_str) if amount_str is not None else None
+    amount = _parse_amount(_extract_amount(data))
 
     normalized_asset = extract_asset_string(data)
 
+    timestamp = _normalize_timestamp(data["created_at"])
     timestamp = _parse_datetime(fields["created_at"])
     transaction_hash = fields["transaction_hash"]
     timestamp = _parse_datetime(data["created_at"])
@@ -446,6 +473,7 @@ def normalize_path_payment_hops(data: dict) -> list[NormalizedTransaction]:
     if not hops:
         return [normalize_operation(data)]
 
+    timestamp = _normalize_timestamp(data["created_at"])
     timestamp = _parse_datetime(fields["created_at"])
     transaction_hash = fields["transaction_hash"]
     timestamp = _parse_datetime(data["created_at"])
@@ -463,7 +491,7 @@ def normalize_path_payment_hops(data: dict) -> list[NormalizedTransaction]:
             sender=hop["from_account"],
             receiver=hop["to_account"],
             asset=hop["asset"],
-            amount=hop["amount"],
+            amount=_parse_amount(hop["amount"]),
             timestamp=timestamp,
         )
         for hop in hops
@@ -643,7 +671,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     normalize = normalize_path_payment_hops if args.hops else (lambda op: [normalize_operation(op)])
     for op in ops:
         for tx in normalize(op):
-            print(json.dumps(_to_record(tx)))
+            print(json.dumps(_to_record(tx), sort_keys=True, allow_nan=False))
     return 0
 
 

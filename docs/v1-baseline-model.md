@@ -112,6 +112,32 @@ snapshot under `metadata["environment"]`.
 - `TrainingReport(environment=...)` records a mapping you supply, and `environment={}` records
   none. Reports persisted before this change have no `environment` key.
 
+## Prediction scores
+
+`GCN` returns log-probabilities. To get per-node class probabilities with a fixed layout, use
+`predict_node_scores` from `astroml.models.prediction_scores`:
+
+```python
+from astroml.models.prediction_scores import predict_node_scores
+
+scores = predict_node_scores(model, x, edge_index)
+scores.probabilities    # [N, C] float32, values in [0, 1], each row sums to 1
+scores.predicted_labels()  # [N] most probable class per node
+scores.to_dict()        # JSON-serialisable, includes contract_version
+```
+
+| Guarantee | Detail |
+| --- | --- |
+| Version | `contract_version` is `PREDICTION_SCORE_CONTRACT_VERSION` (1). Bump it for any change to the layout. |
+| Shape | `[N, C]`, one row per node in the input. |
+| Values | Finite, in `[0, 1]`. Each row sums to 1 within `1e-4`. |
+| Mode | The model runs in evaluation mode without gradients. Its previous training flag is restored. |
+| Inputs | Checked by `prepare_graph_input` first, so the errors match training. Isolated nodes and empty edge lists are valid. |
+
+The function raises `ValueError` rather than returning scores when the model output breaks a
+guarantee. The most common cause is a model that returns raw logits, which is caught because
+log-probabilities are never above 0.
+
 ## Smoke test
 
 `tests/models/test_gcn_smoke.py` runs the whole path on a small synthetic graph that includes

@@ -5,14 +5,28 @@ transaction data, including daily activity counts and burstiness metrics.
 Inputs are pandas DataFrames with configurable timestamp and account columns.
 """
 
+from __future__ import annotations
+
+import re
 from collections.abc import Hashable
+from numbers import Real
 from typing import Any, Union
 
 import numpy as np
 import pandas as pd
 
+from .schema_validation import (
+    V1_ACCOUNT_FEATURE_COLUMNS,
+    V1_ACCOUNT_FEATURE_SCHEMA,
+    V1_TRANSACTION_FREQUENCY_FEATURE,
+    validate_dataframe,
+)
+
 Number = Union[float, int]
 ArrayLike = Union[Number, np.ndarray, pd.Series, list, tuple]
+
+_WINDOW_DURATION = re.compile(r"^(\d+(?:\.\d+)?)([smhd])$")
+_WINDOW_SECONDS = {"s": 1.0, "m": 60.0, "h": 3600.0, "d": 86400.0}
 
 
 def _validate_dataframe(
@@ -360,3 +374,155 @@ def compute_burstiness(
     """
     account_col = kwargs.get("account_col", entity_col)
     return compute_frequency_metrics(df, timestamp_col=timestamp_col, account_col=account_col)
+
+
+def _window_to_seconds(window: str | Real | pd.Timedelta) -> float:
+    """Normalize a configured window to positive seconds."""
+    seconds: float
+    if isinstance(window, pd.Timedelta):
+        seconds = window.total_seconds()
+    elif isinstance(window, bool):
+        raise ValueError("window must be a positive duration, not a boolean")
+    elif isinstance(window, Real):
+        seconds = float(window) * _WINDOW_SECONDS["d"]
+    else:
+        text = str(window).strip().lower()
+        match = _WINDOW_DURATION.fullmatch(text)
+        if match:
+            seconds = float(match.group(1)) * _WINDOW_SECONDS[match.group(2)]
+        elif text.replace(".", "", 1).isdigit():
+            seconds = float(text) * _WINDOW_SECONDS["d"]
+        else:
+            raise ValueError(
+                f"invalid window {window!r}; expected a number of days or a duration "
+                "such as '7d'"
+            )
+
+    if not np.isfinite(seconds) or seconds <= 0:
+        raise ValueError(f"window must be a positive duration, got {window!r}")
+    return seconds
+
+
+def _resolve_snapshot_time(
+    timestamps: pd.Series[Any],
+    snapshot_time: str | pd.Timestamp | None,
+) -> pd.Timestamp:
+    """Resolve the point-in-time cutoff for a window computation."""
+    if snapshot_time is None:
+        resolved = timestamps.max()
+        if pd.isna(resolved):
+            raise ValueError("cannot infer snapshot_time from an empty DataFrame")
+        return pd.Timestamp(resolved)
+
+    try:
+        resolved = pd.Timestamp(snapshot_time)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"invalid snapshot_time {snapshot_time!r}") from exc
+
+    if resolved.tzinfo is not None and timestamps.dt.tz is None:
+        return resolved.tz_localize(None)
+    if resolved.tzinfo is None and timestamps.dt.tz is not None:
+        return resolved.tz_localize(timestamps.dt.tz)
+    return resolved
+
+
+def compute_transaction_frequency(
+    df: pd.DataFrame,
+    window: str | Real | pd.Timedelta = "7d",
+    *,
+    snapshot_time: str | pd.Timestamp | None = None,
+    as_of: str | pd.Timestamp | None = None,
+    window_days: Real | None = None,
+    account_col: str = "account_id",
+    timestamp_col: str = "timestamp",
+) -> pd.DataFrame:
+    """Compute daily transaction frequency for each account in a trailing window.
+
+    Args:
+        df: Transaction DataFrame containing account and timestamp columns.
+        window: Trailing window as ``"7d"``, ``"24h"``, ``"30m"``, ``"60s"``,
+            a :class:`pandas.Timedelta`, or a number of days. Defaults to
+            ``"7d"``.
+        snapshot_time: Inclusive upper bound of the window. Defaults to the
+            latest timestamp in ``df``.
+        as_of: Alias for ``snapshot_time``. Supplying both is an error.
+        window_days: Alias for a numeric ``window`` in days. Supplying both is
+            an error.
+        account_col: Name of the account identifier column.
+        timestamp_col: Name of the timestamp column.
+
+    Returns:
+        A DataFrame with columns ``account_id``, ``feature_name``,
+        ``feature_value``, and ``timestamp``. ``feature_value`` is the number
+        of transactions in ``[snapshot_time - window, snapshot_time]`` divided
+        by the window length in days; ``timestamp`` is ``snapshot_time``.
+
+    Raises:
+        ValueError: If the window is invalid, conflicting aliases are supplied,
+            required columns are missing, the DataFrame fails validation, or a
+            non-empty result does not match the v1 account feature schema.
+
+    Notes:
+        The bound is inclusive on both ends, matching the graph snapshot
+        convention. Transactions after ``snapshot_time`` are never read. Rows
+        are ordered by ``account_id`` so a fixed snapshot produces the same
+        output regardless of input order. Accounts without a transaction in the
+        window are omitted; an empty input with an explicit ``snapshot_time``
+        returns an empty, correctly typed DataFrame.
+
+    Examples:
+        >>> import pandas as pd
+        >>> df = pd.DataFrame({
+        ...     "account_id": ["a1", "a1", "a2"],
+        ...     "timestamp": ["2024-01-01", "2024-01-08", "2024-01-09"],
+        ... })
+        >>> result = compute_transaction_frequency(df, "7d", snapshot_time="2024-01-08")
+        >>> result[["account_id", "feature_name"]].to_dict("records")
+        [{'account_id': 'a1', 'feature_name': 'transaction_frequency'}]
+        >>> round(float(result["feature_value"].iloc[0]), 6)
+        0.285714
+    """
+    if window_days is not None and window != "7d":
+        raise ValueError("provide either window or window_days, not both")
+    if as_of is not None and snapshot_time is not None:
+        raise ValueError("provide either snapshot_time or as_of, not both")
+
+    selected_window: str | Real | pd.Timedelta = window_days if window_days is not None else window
+    seconds = _window_to_seconds(selected_window)
+
+    working_df = df.copy()
+    _validate_dataframe(working_df, timestamp_col=timestamp_col, account_col=account_col)
+    cutoff = _resolve_snapshot_time(
+        working_df[timestamp_col],
+        snapshot_time if snapshot_time is not None else as_of,
+    )
+    start = cutoff - pd.Timedelta(seconds=seconds)
+
+    window_df = working_df.loc[
+        working_df[timestamp_col].between(start, cutoff, inclusive="both")
+    ].copy()
+    window_df[account_col] = window_df[account_col].astype(str)
+
+    rows = []
+    for account_value, account_df in window_df.groupby(account_col, sort=True):
+        rows.append(
+            {
+                "account_id": account_value,
+                "feature_name": V1_TRANSACTION_FREQUENCY_FEATURE,
+                "feature_value": float(len(account_df)) / (seconds / _WINDOW_SECONDS["d"]),
+                "timestamp": cutoff,
+            }
+        )
+
+    result = pd.DataFrame(rows, columns=list(V1_ACCOUNT_FEATURE_COLUMNS))
+    result["account_id"] = result["account_id"].astype(str)
+    result["feature_name"] = result["feature_name"].astype(str)
+    result["feature_value"] = result["feature_value"].astype(float)
+    result["timestamp"] = pd.to_datetime(result["timestamp"])
+
+    if not result.empty:
+        validation = validate_dataframe(result, V1_ACCOUNT_FEATURE_SCHEMA)
+        if not validation.is_valid:
+            raise ValueError(f"computed features do not match v1 schema: {validation.summary()}")
+
+    return result

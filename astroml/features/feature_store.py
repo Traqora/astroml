@@ -299,7 +299,8 @@ class FeatureStorage:
     def _init_database(self) -> None:
         """Initialize SQLite database with required tables."""
         with sqlite3.connect(self.db_path) as conn:
-            conn.executescript("""
+            conn.executescript(
+                """
                 CREATE TABLE IF NOT EXISTS feature_definitions (
                     feature_id TEXT PRIMARY KEY,
                     name TEXT NOT NULL,
@@ -338,7 +339,8 @@ class FeatureStorage:
                 
                 CREATE INDEX IF NOT EXISTS idx_feature_definitions_status 
                     ON feature_definitions(status);
-            """)
+            """
+            )
 
     def store_feature_definition(self, feature_def: FeatureDefinition) -> None:
         """Store feature definition in database.
@@ -464,30 +466,60 @@ class FeatureStorage:
 
         return query, params
 
+    def _sidecar_path(self, feature_id: str) -> Path:
+        return self.data_path / f"{feature_id}.definition.json"
+
     def store_feature_values(
         self,
         feature_id: str,
         values: pd.DataFrame,
         metadata: dict[str, Any] | None = None,
+        definition: FeatureDefinition | None = None,
     ) -> None:
-        """Store computed feature values.
+        """Store computed feature values and their definition alongside them.
+
+        Values go to ``<feature_id>.parquet``. A sidecar
+        ``<feature_id>.definition.json`` holds the definition, the caller's
+        metadata and the row count, so the values can still be interpreted
+        without the SQLite metadata database. Parquet drops ``DataFrame.attrs``,
+        so metadata is written to the sidecar rather than to the frame.
 
         Args:
             feature_id: Feature identifier
             values: DataFrame with feature values indexed by entity
-            metadata: Additional metadata
+            metadata: Additional metadata, persisted in the sidecar
+            definition: Definition of the version being written, persisted in
+                the sidecar. Omit for legacy writers; the values file is then
+                written without a sidecar definition.
         """
-        # Store as parquet file for efficient storage and retrieval
         file_path = self.data_path / f"{feature_id}.parquet"
-
-        # Add metadata to DataFrame
-        if metadata:
-            values.attrs["metadata"] = metadata
-            values.attrs["feature_id"] = feature_id
-            values.attrs["stored_at"] = datetime.utcnow().isoformat()
-
         values.to_parquet(file_path, index=True)
+
+        sidecar = {
+            "feature_id": feature_id,
+            "stored_at": datetime.utcnow().isoformat(),
+            "row_count": int(len(values)),
+            "metadata": metadata or {},
+            "definition": definition.to_dict() if definition is not None else None,
+        }
+        self._sidecar_path(feature_id).write_text(
+            json.dumps(sidecar, indent=2, sort_keys=True, default=str), encoding="utf-8"
+        )
         logger.info(f"Stored {len(values)} feature values for {feature_id}")
+
+    def read_feature_sidecar(self, feature_id: str) -> dict[str, Any] | None:
+        """Return the sidecar written with a version's values, or None if absent."""
+        path = self._sidecar_path(feature_id)
+        if not path.exists():
+            return None
+        return json.loads(path.read_text(encoding="utf-8"))
+
+    def read_feature_definition_from_values(self, feature_id: str) -> FeatureDefinition | None:
+        """Rebuild a version's definition from its sidecar, without the SQLite database."""
+        sidecar = self.read_feature_sidecar(feature_id)
+        if not sidecar or not sidecar.get("definition"):
+            return None
+        return FeatureDefinition.from_dict(sidecar["definition"])
 
     def get_feature_values(
         self,
@@ -1157,7 +1189,9 @@ class FeatureStore:
 
         # Store values if not dry run
         if not dry_run:
-            self.storage.store_feature_values(feature_def.feature_id, values, metadata)
+            self.storage.store_feature_values(
+                feature_def.feature_id, values, metadata, definition=feature_def
+            )
 
             # Invalidate cache entry so the next read fetches fresh data.
             with self._cache_lock:

@@ -24,8 +24,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
@@ -71,6 +73,112 @@ def _require_operation_field(data: dict, field: str) -> Any:
 def _validated_operation_fields(data: dict) -> dict[str, Any]:
     """Validate and return the required operation fields exactly once."""
     return {field: _require_operation_field(data, field) for field in _REQUIRED_OPERATION_FIELDS}
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class NormalizationStats:
+    """Counters describing the outcome of one or more normalization batches.
+
+    Records are counted per emitted ``NormalizedTransaction`` (a path payment
+    can yield several), while rejections are counted per input operation, so
+    ``accepted_records + rejected_operations`` is not a meaningful sum. Each
+    rejection is attributed to the failing field when known, otherwise to the
+    error code.
+    """
+
+    accepted_records: int = 0
+    rejected_operations: int = 0
+    rejected_by_reason: dict[str, int] = field(default_factory=dict)
+
+    def record_accepted(self, count: int = 1) -> None:
+        """Account for ``count`` successfully normalized records."""
+        self.accepted_records += count
+
+    def record_rejected(self, error: IngestionError) -> None:
+        """Account for one rejected operation and the reason it failed."""
+        self.rejected_operations += 1
+        reason = str(error.context.get("field") or error.code)
+        self.rejected_by_reason[reason] = (
+            self.rejected_by_reason.get(reason, 0) + 1
+        )
+
+    def merge(self, other: "NormalizationStats") -> None:
+        """Fold another stats object into this one."""
+        self.accepted_records += other.accepted_records
+        self.rejected_operations += other.rejected_operations
+        for reason, count in other.rejected_by_reason.items():
+            self.rejected_by_reason[reason] = (
+                self.rejected_by_reason.get(reason, 0) + count
+            )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a JSON-safe report of the counters."""
+        return {
+            "accepted_records": self.accepted_records,
+            "rejected_operations": self.rejected_operations,
+            "rejected_by_reason": dict(sorted(self.rejected_by_reason.items())),
+        }
+
+
+def normalize_batch(
+    operations: Iterable[dict],
+    *,
+    stats: NormalizationStats | None = None,
+    expand_hops: bool = False,
+    on_error: Callable[[dict, IngestionError], None] | None = None,
+) -> tuple[list[NormalizedTransaction], NormalizationStats]:
+    """Normalize operations, counting rejected records instead of aborting.
+
+    Args:
+        operations: Raw Horizon operation payloads.
+        stats: Optional counters to accumulate into (useful across batches).
+        expand_hops: Use :func:`normalize_path_payment_hops` so path payments
+            produce one record per hop.
+        on_error: Optional callback invoked with the payload and the typed
+            error for every rejected operation (for example, to log it).
+
+    Returns:
+        The accepted records and the updated counters. Only
+        :class:`IngestionError` is treated as a rejection; programming errors
+        propagate so they are never silently counted as bad input.
+    """
+    counters = stats if stats is not None else NormalizationStats()
+    accepted: list[NormalizedTransaction] = []
+
+    for operation in operations:
+        try:
+            records = (
+                normalize_path_payment_hops(operation)
+                if expand_hops
+                else [normalize_operation(operation)]
+            )
+        except IngestionError as exc:
+            counters.record_rejected(exc)
+            if on_error is not None:
+                on_error(operation, exc)
+            else:
+                logger.warning(
+                    "Rejected operation during normalization: %s", exc.message,
+                    extra={"context": exc.context},
+                )
+            continue
+        accepted.extend(records)
+        counters.record_accepted(len(records))
+
+    return accepted, counters
+
+
+def _parse_created_at(value: str) -> datetime:
+    """Parse ``created_at`` and surface malformed values as an IngestionError."""
+    try:
+        return _parse_datetime(value)
+    except ValueError as exc:
+        raise IngestionError(
+            f"Invalid created_at timestamp: {value!r}",
+            field="created_at",
+            value=value,
+        ) from exc
 
 
 def _natural_key(data: dict) -> tuple[int | None, int | None]:
@@ -112,6 +220,8 @@ def normalize_operation(data: dict) -> NormalizedTransaction:
 
     timestamp = _parse_datetime(fields["created_at"])
     transaction_hash = fields["transaction_hash"]
+    timestamp = _parse_created_at(data["created_at"])
+    transaction_hash = data["transaction_hash"]
     ledger_sequence, operation_id = _natural_key(data)
 
     return NormalizedTransaction(
@@ -152,6 +262,8 @@ def normalize_path_payment_hops(data: dict) -> list[NormalizedTransaction]:
 
     timestamp = _parse_datetime(fields["created_at"])
     transaction_hash = fields["transaction_hash"]
+    timestamp = _parse_created_at(data["created_at"])
+    transaction_hash = data["transaction_hash"]
     ledger_sequence, operation_id = _natural_key(data)
 
     return [

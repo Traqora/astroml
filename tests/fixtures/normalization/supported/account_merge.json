@@ -1,0 +1,26 @@
+{
+  "operation_type": "account_merge",
+  "expand_hops": false,
+  "operation": {
+    "id": "4299262275584",
+    "type": "account_merge",
+    "source_account": "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "into": "GDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD",
+    "balance": "12.0",
+    "created_at": "2024-01-15T12:40:00Z",
+    "transaction_hash": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+  },
+  "expected": [
+    {
+      "transaction_hash": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "ledger_sequence": 1001,
+      "operation_id": 4299262275584,
+      "hop_index": 0,
+      "sender": "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "receiver": "GDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD",
+      "asset": "UNKNOWN",
+      "amount": null,
+      "timestamp": "2024-01-15T12:40:00+00:00"
+    }
+  ]
+}

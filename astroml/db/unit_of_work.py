@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Iterator
 from contextlib import contextmanager
 
@@ -13,7 +14,8 @@ from astroml.db.repositories import (
     ProcessedLedgerRepository,
     TransactionRepository,
 )
-from astroml.utils.exceptions import AstroMLError
+
+logger = logging.getLogger(__name__)
 
 
 class UnitOfWork:
@@ -63,19 +65,34 @@ class UnitOfWork:
     def __exit__(
         self, exc_type: type | None, _exc_val: Exception | None, _exc_tb: object | None
     ) -> None:
-        if exc_type is not None:
-            self.rollback()
-        self.close()
+        try:
+            if exc_type is not None:
+                try:
+                    self.rollback()
+                except Exception:  # keep the original error, still close below
+                    logger.exception("Unit of work rollback failed")
+        finally:
+            # Close even if the rollback itself raised (#1142).
+            self.close()
 
 
 @contextmanager
 def unit_of_work(session: Session) -> Iterator[UnitOfWork]:
+    """Yield a unit of work, committing on success and rolling back on error.
+
+    Every exception rolls back -- not only :class:`AstroMLError` -- because
+    any failure can leave the session holding a half-applied transaction.
+    The session is closed in every case.
+    """
     uow = UnitOfWork(session)
     try:
         yield uow
         uow.commit()
-    except AstroMLError:
-        uow.rollback()
+    except BaseException:
+        try:
+            uow.rollback()
+        except Exception:  # keep the original error, still close below
+            logger.exception("Unit of work rollback failed")
         raise
     finally:
         uow.close()

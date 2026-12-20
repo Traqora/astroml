@@ -342,6 +342,43 @@ class FeatureStorage:
             """
             )
 
+    def health_check(self) -> dict[str, Any]:
+        """Check whether the SQLite metadata database and data directory are usable.
+
+        Returns:
+            Dict with ``status`` (``"healthy"`` or ``"unhealthy"``), and for
+            each sub-check (``database``, ``data_directory``) a dict with
+            its own ``status`` and, on failure, an ``error`` message.
+        """
+        checks: dict[str, Any] = {}
+
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                conn.execute("SELECT 1").fetchone()
+            checks["database"] = {"status": "healthy", "path": str(self.db_path)}
+        except sqlite3.Error as exc:
+            checks["database"] = {
+                "status": "unhealthy",
+                "path": str(self.db_path),
+                "error": str(exc),
+            }
+
+        if self.data_path.is_dir():
+            checks["data_directory"] = {"status": "healthy", "path": str(self.data_path)}
+        else:
+            checks["data_directory"] = {
+                "status": "unhealthy",
+                "path": str(self.data_path),
+                "error": "data directory does not exist",
+            }
+
+        overall = (
+            "healthy"
+            if all(c["status"] == "healthy" for c in checks.values())
+            else "unhealthy"
+        )
+        return {"status": overall, "checks": checks}
+
     def store_feature_definition(self, feature_def: FeatureDefinition) -> None:
         """Store feature definition in database.
 
@@ -1622,6 +1659,57 @@ class FeatureStore:
             self._value_cache.clear()
             self._current_cache_size_bytes = 0
         logger.info("Feature cache cleared")
+
+    def health_check(self) -> dict[str, Any]:
+        """Check whether the feature store's backends are reachable and usable (#1183).
+
+        Aggregates the metadata-storage health check (SQLite connectivity
+        and the on-disk data directory) with lightweight reachability
+        checks on the online and offline stores, plus the current cache
+        stats. Never raises: a failing sub-check is reported as
+        ``"unhealthy"`` with an ``error`` message rather than propagating
+        the underlying exception, so a caller can surface this as an
+        API/monitoring endpoint without a try/except of its own.
+
+        Returns:
+            Dict with ``status`` (``"healthy"`` or ``"unhealthy"``), a
+            ``checks`` dict keyed by backend name, and a ``cache`` dict
+            with the current :meth:`get_cache_stats` output.
+        """
+        storage_health = self.storage.health_check()
+        checks: dict[str, Any] = dict(storage_health["checks"])
+
+        try:
+            # No online store currently exposes a dedicated ping; its
+            # presence and class name are the extent of what can be
+            # checked generically across backends.
+            checks["online_store"] = {
+                "status": "healthy" if self.online_store is not None else "unhealthy",
+                "backend": type(self.online_store).__name__,
+            }
+        except Exception as exc:  # pragma: no cover - defensive
+            checks["online_store"] = {"status": "unhealthy", "error": str(exc)}
+
+        try:
+            offline_ok = self.offline_store.storage_path.is_dir()
+            checks["offline_store"] = {
+                "status": "healthy" if offline_ok else "unhealthy",
+                "path": str(self.offline_store.storage_path),
+            }
+        except Exception as exc:  # pragma: no cover - defensive
+            checks["offline_store"] = {"status": "unhealthy", "error": str(exc)}
+
+        overall = (
+            "healthy"
+            if all(c.get("status") == "healthy" for c in checks.values())
+            else "unhealthy"
+        )
+
+        return {
+            "status": overall,
+            "checks": checks,
+            "cache": self.get_cache_stats(),
+        }
 
     def get_cache_stats(self) -> dict[str, Any]:
         """Return cache statistics including hit/miss/eviction metrics.

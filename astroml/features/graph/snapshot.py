@@ -731,6 +731,10 @@ def iter_window_bounds(
     while start < t_now:
         end = min(start + win_delta, t_now)
         yield WindowBounds(index=index, start=start, end=end, is_final=end >= t_now)
+        start += step_delta
+        index += 1
+
+
 def _iter_window_slices(
     t0: datetime,
     t_now: datetime,
@@ -937,9 +941,6 @@ def iter_db_snapshot_edges(
         t0 = t0.replace(tzinfo=timezone.utc)
 
     for bounds in iter_window_bounds(t0, t_now, window, step):
-    for index, window_start, window_end in _iter_window_slices(
-        t0, t_now, win_delta, step_delta
-    ):
         result = session.execute(
             select(
                 NormalizedTransaction.sender,
@@ -1194,7 +1195,6 @@ def iter_db_snapshots(
         t0 = t0.replace(tzinfo=timezone.utc)
 
     bounds_iter = iter_window_bounds(t0, t_now, window, step)
-    slices = _iter_window_slices(t0, t_now, win_delta, step_delta)
 
     if workers > 1 and not session_provided:
         session.close()
@@ -1213,11 +1213,6 @@ def iter_db_snapshots(
                         exhausted = True
                         break
                     futures[bounds.index] = executor.submit(
-                        index, window_start, window_end = next(slices)
-                    except StopIteration:
-                        exhausted = True
-                        break
-                    futures[index] = executor.submit(
                         _build_snapshot_window_with_retry,
                         bounds.index,
                         bounds.start,
@@ -1243,7 +1238,6 @@ def iter_db_snapshots(
         return
 
     for bounds in bounds_iter:
-    for index, window_start, window_end in slices:
         result = session.execute(
             select(
                 NormalizedTransaction.sender,
@@ -1381,12 +1375,6 @@ def parallel_build_snapshots(
     windows_args: list[tuple[int, datetime, datetime, int, datetime]] = [
         (bounds.index, bounds.start, bounds.end, chunk_size, t_now)
         for bounds in iter_window_bounds(t0, t_now, window, step)
-    # Pre-compute all window arguments; a zero-width range is one empty window.
-    windows_args: list[tuple[int, datetime, datetime, int, datetime]] = [
-        (index, window_start, window_end, chunk_size, t_now)
-        for index, window_start, window_end in _iter_window_slices(
-            t0, t_now, win_delta, step_delta
-        )
     ]
 
     if not windows_args:

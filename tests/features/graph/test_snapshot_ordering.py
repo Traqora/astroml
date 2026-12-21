@@ -58,7 +58,16 @@ def session(engine):
     db.close()
 
 
-def _row(ledger: int, hop: int, src: str, dst: str, ts: datetime, op: int | None = None):
+def _row(
+    ledger: int,
+    hop: int,
+    src: str,
+    dst: str,
+    ts: datetime,
+    op: int | None = None,
+    asset: str = "native",
+    amount: float = 1.0,
+):
     """A normalized activity row keyed the way ingestion writes one.
 
     The operation id is a toid, so ``ledger_sequence`` and ``operation_id``
@@ -71,8 +80,8 @@ def _row(ledger: int, hop: int, src: str, dst: str, ts: datetime, op: int | None
         hop_index=hop,
         sender=src,
         receiver=dst,
-        asset="native",
-        amount=1.0,
+        asset=asset,
+        amount=amount,
         timestamp=ts,
     )
 
@@ -133,6 +142,21 @@ class TestCanonicalTieOrder:
 
         assert [(e.src, e.dst) for e in window] == [("a", "y"), ("a", "z"), ("b", "x")]
 
+    def test_equal_endpoint_ties_are_ordered_by_asset_and_amount(self):
+        edges = [
+            Edge("a", "b", 100, asset="USDC", amount=2.0),
+            Edge("a", "b", 100, asset="XLM", amount=1.0),
+            Edge("a", "b", 100, asset="USDC", amount=1.0),
+        ]
+
+        _, window = window_snapshot(edges, 100, 100, presorted=False)
+
+        assert [(edge.asset, edge.amount) for edge in window] == [
+            ("USDC", 1.0),
+            ("USDC", 2.0),
+            ("XLM", 1.0),
+        ]
+
     def test_any_input_order_yields_the_same_sequence(self):
         """Sorting on the timestamp alone left ties in the caller's order."""
         edges = [
@@ -155,6 +179,32 @@ class TestCanonicalTieOrder:
 
 class TestDatabaseTotalOrder:
     """The DB builders sort by the chain's order, not by timestamp alone."""
+
+    def test_database_snapshot_preserves_timestamp_and_asset_identity(self, session):
+        session.add(
+            _row(
+                ledger=10,
+                hop=0,
+                src="sender",
+                dst="receiver",
+                ts=T0,
+                asset="USDC:GISSUER",
+                amount=6.5,
+            )
+        )
+        session.commit()
+
+        windows = list(iter_db_snapshots("1h", t0=T0, t_now=T1, session=session))
+
+        assert windows[0].edges == [
+            Edge(
+                src="sender",
+                dst="receiver",
+                timestamp=int(T0.timestamp()),
+                asset="USDC:GISSUER",
+                amount=6.5,
+            )
+        ]
 
     def test_rows_sharing_a_timestamp_come_back_in_ledger_order(self, session):
         """Insertion order contradicts the natural key, so the test can tell

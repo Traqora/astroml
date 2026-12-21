@@ -22,14 +22,35 @@ from astroml.features.graph.snapshot import (
 UTC_NOON = datetime(2024, 1, 1, 12, 0, tzinfo=timezone.utc)
 
 
-def _row(sender, receiver, timestamp):
-    return type("Row", (), {"sender": sender, "receiver": receiver, "timestamp": timestamp})()
+def _row(sender, receiver, timestamp, asset=None, amount=None):
+    return type(
+        "Row",
+        (),
+        {
+            "sender": sender,
+            "receiver": receiver,
+            "timestamp": timestamp,
+            "asset": asset,
+            "amount": amount,
+        },
+    )()
 
 
 class TestPaymentEdge:
     def test_distinct_accounts_become_a_directed_edge(self):
         assert payment_edge("GAAA", "GBBB", UTC_NOON) == Edge(
             src="GAAA", dst="GBBB", timestamp=int(UTC_NOON.timestamp())
+        )
+
+    def test_asset_and_amount_are_preserved(self):
+        edge = payment_edge("GAAA", "GBBB", UTC_NOON, "USDC:GISSUER", 12.5)
+
+        assert edge == Edge(
+            src="GAAA",
+            dst="GBBB",
+            timestamp=int(UTC_NOON.timestamp()),
+            asset="USDC:GISSUER",
+            amount=12.5,
         )
 
     def test_missing_receiver_is_not_a_payment(self):
@@ -47,6 +68,10 @@ class TestPaymentEdge:
     def test_blank_receiver_is_malformed(self):
         with pytest.raises(ValueError, match="blank receiver"):
             payment_edge("GAAA", "  ", UTC_NOON)
+
+    def test_blank_asset_is_malformed(self):
+        with pytest.raises(ValueError, match="invalid asset"):
+            payment_edge("GAAA", "GBBB", UTC_NOON, "  ")
 
     def test_missing_timestamp_is_malformed(self):
         with pytest.raises(ValueError, match="no timestamp"):
@@ -95,10 +120,26 @@ class TestEdgesFromPaymentRows:
         ]
 
     def test_accepts_mapping_rows(self):
-        rows = iter([{"sender": "A", "receiver": "B", "timestamp": UTC_NOON}])
+        rows = iter(
+            [
+                {
+                    "sender": "A",
+                    "receiver": "B",
+                    "timestamp": UTC_NOON,
+                    "asset": "USDC:GISSUER",
+                    "amount": 4.25,
+                }
+            ]
+        )
 
         assert list(edges_from_payment_rows(rows)) == [
-            Edge(src="A", dst="B", timestamp=int(UTC_NOON.timestamp()))
+            Edge(
+                src="A",
+                dst="B",
+                timestamp=int(UTC_NOON.timestamp()),
+                asset="USDC:GISSUER",
+                amount=4.25,
+            )
         ]
 
     def test_empty_input_yields_nothing(self):

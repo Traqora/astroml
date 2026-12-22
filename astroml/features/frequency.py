@@ -18,6 +18,8 @@ import pandas as pd
 from .schema_validation import (
     V1_ACCOUNT_FEATURE_COLUMNS,
     V1_ACCOUNT_FEATURE_SCHEMA,
+    V1_INCOMING_TRANSACTION_COUNT_FEATURE,
+    V1_OUTGOING_TRANSACTION_COUNT_FEATURE,
     V1_TRANSACTION_FREQUENCY_FEATURE,
     validate_dataframe,
 )
@@ -514,6 +516,93 @@ def compute_transaction_frequency(
                 "feature_value": float(len(account_df)) / (seconds / _WINDOW_SECONDS["d"]),
                 "timestamp": cutoff,
             }
+        )
+
+    result = pd.DataFrame(rows, columns=list(V1_ACCOUNT_FEATURE_COLUMNS))
+    result["account_id"] = result["account_id"].astype(str)
+    result["feature_name"] = result["feature_name"].astype(str)
+    result["feature_value"] = result["feature_value"].astype(float)
+    result["timestamp"] = pd.to_datetime(result["timestamp"])
+
+    if not result.empty:
+        validation = validate_dataframe(result, V1_ACCOUNT_FEATURE_SCHEMA)
+        if not validation.is_valid:
+            raise ValueError(f"computed features do not match v1 schema: {validation.summary()}")
+
+    return result
+
+
+def compute_incoming_outgoing_transaction_counts(
+    df: pd.DataFrame,
+    window: str | Real | pd.Timedelta | None = None,
+    *,
+    snapshot_time: str | pd.Timestamp | None = None,
+    as_of: str | pd.Timestamp | None = None,
+    window_days: Real | None = None,
+    source_col: str = "source_account",
+    destination_col: str = "destination_account",
+    timestamp_col: str = "timestamp",
+) -> pd.DataFrame:
+    """Count incoming and outgoing transactions per account in a trailing window.
+
+    The window is inclusive at both ends and is bounded above by
+    ``snapshot_time``. Accounts involved in at least one in-window transaction
+    receive both directional features; a missing direction is recorded as
+    zero. Self-transfers count once in each direction.
+    """
+    if window_days is not None and window is not None:
+        raise ValueError("provide either window or window_days, not both")
+    if as_of is not None and snapshot_time is not None:
+        raise ValueError("provide either snapshot_time or as_of, not both")
+
+    selected_window: str | Real | pd.Timedelta = (
+        window_days if window_days is not None else ("7d" if window is None else window)
+    )
+    seconds = _window_to_seconds(selected_window)
+
+    required_cols = [source_col, destination_col, timestamp_col]
+    missing_cols = [column for column in required_cols if column not in df.columns]
+    if missing_cols:
+        missing = ", ".join(f"'{column}'" for column in missing_cols)
+        raise ValueError(f"DataFrame missing required columns: {missing}")
+
+    working_df = df.copy()
+    _validate_dataframe(working_df, timestamp_col=timestamp_col, account_col=source_col)
+    if working_df[destination_col].isna().any():
+        raise ValueError(f"Column '{destination_col}' contains null values")
+
+    cutoff = _resolve_snapshot_time(
+        working_df[timestamp_col],
+        snapshot_time if snapshot_time is not None else as_of,
+    )
+    start = cutoff - pd.Timedelta(seconds=seconds)
+    window_df = working_df.loc[
+        working_df[timestamp_col].between(start, cutoff, inclusive="both")
+    ].copy()
+
+    sources = window_df[source_col].astype(str)
+    destinations = window_df[destination_col].astype(str)
+    outgoing_counts = sources.value_counts()
+    incoming_counts = destinations.value_counts()
+    accounts = sorted(set(sources) | set(destinations))
+
+    rows = []
+    for account_id in accounts:
+        rows.extend(
+            [
+                {
+                    "account_id": account_id,
+                    "feature_name": V1_INCOMING_TRANSACTION_COUNT_FEATURE,
+                    "feature_value": float(incoming_counts.get(account_id, 0)),
+                    "timestamp": cutoff,
+                },
+                {
+                    "account_id": account_id,
+                    "feature_name": V1_OUTGOING_TRANSACTION_COUNT_FEATURE,
+                    "feature_value": float(outgoing_counts.get(account_id, 0)),
+                    "timestamp": cutoff,
+                },
+            ]
         )
 
     result = pd.DataFrame(rows, columns=list(V1_ACCOUNT_FEATURE_COLUMNS))

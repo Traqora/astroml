@@ -116,7 +116,7 @@ table is the author's responsibility.
 | Format | Parquet, written with `DataFrame.to_parquet(index=True)`; the index is the entity ID |
 | Write semantics | **Replace.** Each write overwrites that version's file; the last write wins. There is no append or merge. |
 | Other versions | A write touches only its own feature ID. Other versions are never modified. |
-| Validation | With `validate_schema=True` (the default), values are checked against `FEATURE_VALUE_SCHEMA` (`entity_id: str`, `value: float`, `timestamp: datetime`, at least one row). An invalid frame is **not** stored. |
+| Validation | With `validate_schema=True` (the default), values are checked against `FEATURE_VALUE_SCHEMA` (`entity_id: str`, `value: float`, `timestamp: datetime`, at least one row). Every issue is reported as a **warning** in the returned `ValidationResult`, and the write still happens, including for an empty frame. Callers must read `result.issues` themselves. `dry_run=True` validates and writes nothing. |
 | Point-in-time | Not supported for stored values in v1: the `timestamp` argument of `get_feature()` is accepted but ignored. Use the offline store (`get_historical_features`) for point-in-time reads. |
 
 ## 6. Freshness guarantees

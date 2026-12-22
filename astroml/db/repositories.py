@@ -71,11 +71,20 @@ class TransactionRepository:
         return self._session.execute(stmt).scalar_one_or_none()
 
     def get_by_ledger_range(self, start: int, end: int) -> Sequence[Transaction]:
+        """Transactions in the inclusive ledger range ``[start, end]``.
+
+        Ordered by ``(ledger_sequence, created_at)``: the ledger is the
+        blockchain's own order, and it is the leading column of
+        ``ix_transactions_ledger_sequence_created_at``, so the range and the
+        ordering are both served by that one index (#1140). Ordering by
+        ``created_at`` alone left the order of same-second transactions to
+        the database.
+        """
         stmt = (
             select(Transaction)
             .where(Transaction.ledger_sequence >= start)
             .where(Transaction.ledger_sequence <= end)
-            .order_by(Transaction.created_at)
+            .order_by(Transaction.ledger_sequence, Transaction.created_at)
         )
         return self._session.execute(stmt).scalars().all()
 

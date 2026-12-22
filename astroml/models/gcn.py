@@ -18,11 +18,25 @@ class GCN(nn.Module):
     """
 
     def __init__(
-        self, input_dim: int, hidden_dim: int, output_dim: int, dropout: float = 0.5
+        self,
+        input_dim: int,
+        hidden_dim: int,
+        output_dim: int,
+        dropout: float = 0.5,
+        seed: int | None = None,
     ) -> None:
         super().__init__()
-        self.conv1 = GCNConv(input_dim, hidden_dim)
-        self.conv2 = GCNConv(hidden_dim, output_dim)
+        if seed is None:
+            self.conv1 = GCNConv(input_dim, hidden_dim)
+            self.conv2 = GCNConv(hidden_dim, output_dim)
+        else:
+            from astroml.training.seed import validate_seed
+
+            validate_seed(seed)
+            with torch.random.fork_rng(devices=[]):
+                torch.random.default_generator.manual_seed(seed)
+                self.conv1 = GCNConv(input_dim, hidden_dim)
+                self.conv2 = GCNConv(hidden_dim, output_dim)
         self.dropout = dropout
 
     def forward(self, x, edge_index) -> Any:

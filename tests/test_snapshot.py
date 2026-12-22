@@ -210,7 +210,7 @@ def test_build_snapshot_window_retries_transient_failures(monkeypatch):
     monkeypatch.setattr("astroml.db.session.get_session", lambda: session)
     monkeypatch.setattr("astroml.features.graph.snapshot.time.sleep", lambda _seconds: None)
 
-    window = _build_snapshot_window(0, t0, t1, chunk_size=10, max_retries=3)
+    window = _build_snapshot_window(0, t0, t1, chunk_size=10, t_now=t1, max_retries=3)
 
     assert window.edges == [Edge(src="alice", dst="bob", timestamp=int(t0.timestamp()))]
     # 2 failed attempts + 1 successful attempt
@@ -230,7 +230,7 @@ def test_build_snapshot_window_raises_after_exhausting_retries(monkeypatch):
     monkeypatch.setattr("astroml.features.graph.snapshot.time.sleep", lambda _seconds: None)
 
     with pytest.raises(RuntimeError, match="transient db error #4"):
-        _build_snapshot_window(0, t0, t1, chunk_size=10, max_retries=3)
+        _build_snapshot_window(0, t0, t1, chunk_size=10, t_now=t1, max_retries=3)
 
     # 1 initial attempt + 3 retries = 4 total attempts, then give up.
     assert session.execute_calls == 4
@@ -249,7 +249,7 @@ def test_build_snapshot_window_logs_each_retry_attempt(monkeypatch, caplog):
     monkeypatch.setattr("astroml.features.graph.snapshot.time.sleep", lambda _seconds: None)
 
     with caplog.at_level("WARNING", logger="astroml.features.graph.snapshot"):
-        _build_snapshot_window(0, t0, t1, chunk_size=10, max_retries=3)
+        _build_snapshot_window(0, t0, t1, chunk_size=10, t_now=t1, max_retries=3)
 
     assert any("attempt 1/4" in record.message for record in caplog.records)
 

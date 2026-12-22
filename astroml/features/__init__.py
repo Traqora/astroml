@@ -28,6 +28,7 @@ Dependencies:
 """
 
 from . import (
+    asset_diversity,
     embedding_features,
     frequency,
     graph_validation,
@@ -87,6 +88,15 @@ from .feature_versioning import (
     compute_feature_hash,
     create_version_manager,
 )
+from .frequency import (
+    compute_incoming_outgoing_transaction_counts,
+    compute_transaction_frequency,
+)
+from .asset_diversity import (
+    V1_ASSET_DIVERSITY_FEATURE_NAMES,
+    compute_asset_diversity,
+    compute_asset_diversity_features,
+)
 from .frequency import compute_transaction_frequency
 
 # LLM Feature Store components
@@ -103,6 +113,8 @@ from .schema_validation import (
     V1_ACCOUNT_FEATURE_COLUMNS,
     V1_ACCOUNT_FEATURE_NAMES,
     V1_ACCOUNT_FEATURE_SCHEMA,
+    V1_INCOMING_TRANSACTION_COUNT_FEATURE,
+    V1_OUTGOING_TRANSACTION_COUNT_FEATURE,
     V1_TRANSACTION_FREQUENCY_FEATURE,
     validate_dataframe,
 )
@@ -158,10 +170,16 @@ __all__ = [
     "create_computation_engine",
     "compute_feature",
     "compute_transaction_frequency",
+    "compute_incoming_outgoing_transaction_counts",
+    "compute_asset_diversity",
+    "compute_asset_diversity_features",
+    "V1_ASSET_DIVERSITY_FEATURE_NAMES",
     "validate_dataframe",
     "V1_ACCOUNT_FEATURE_COLUMNS",
     "V1_ACCOUNT_FEATURE_NAMES",
     "V1_ACCOUNT_FEATURE_SCHEMA",
+    "V1_INCOMING_TRANSACTION_COUNT_FEATURE",
+    "V1_OUTGOING_TRANSACTION_COUNT_FEATURE",
     "V1_TRANSACTION_FREQUENCY_FEATURE",
     # Feature transformations
     "FeatureTransformer",

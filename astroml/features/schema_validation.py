@@ -198,9 +198,15 @@ class ColumnSchema:
         dtype_map = {
             "int": ["int64", "int32", "int16", "int8", "uint64", "uint32", "uint16", "uint8"],
             "float": ["float64", "float32"],
-            "str": ["object", "string"],
+            "str": ["object", "string", "str"],
             "bool": ["bool"],
-            "datetime": ["datetime64[ns]", "datetime64[ns, UTC]"],
+            "datetime": [
+                "datetime64[ns]",
+                "datetime64[us]",
+                "datetime64[ms]",
+                "datetime64[s]",
+                "datetime64[ns, UTC]",
+            ],
         }
 
         if self.dtype in dtype_map:
@@ -218,6 +224,7 @@ class DataFrameSchema:
     required_columns: set[str] = field(default_factory=set)
     min_rows: int | None = None
     max_rows: int | None = None
+    exact_columns: bool = False
 
     def __post_init__(self) -> None:
         """Initialize required columns from column definitions."""
@@ -242,6 +249,14 @@ class DataFrameSchema:
             result.add_error(
                 "__row_count__", f"DataFrame has {row_count} rows, maximum {self.max_rows} allowed"
             )
+
+        if self.exact_columns:
+            unexpected_columns = set(df.columns) - {column.name for column in self.columns}
+            if unexpected_columns:
+                result.add_error(
+                    "__columns__",
+                    f"Unexpected columns: {sorted(unexpected_columns)}",
+                )
 
         # Check required columns
         missing_columns = self.required_columns - set(df.columns)
@@ -299,16 +314,28 @@ V1_ACCOUNT_FEATURE_COLUMNS = (
     "timestamp",
 )
 V1_TRANSACTION_FREQUENCY_FEATURE = "transaction_frequency"
-V1_ACCOUNT_FEATURE_NAMES = (V1_TRANSACTION_FREQUENCY_FEATURE,)
+V1_INCOMING_TRANSACTION_COUNT_FEATURE = "incoming_transaction_count"
+V1_OUTGOING_TRANSACTION_COUNT_FEATURE = "outgoing_transaction_count"
+V1_ACCOUNT_FEATURE_NAMES = (
+    V1_TRANSACTION_FREQUENCY_FEATURE,
+    V1_INCOMING_TRANSACTION_COUNT_FEATURE,
+    V1_OUTGOING_TRANSACTION_COUNT_FEATURE,
+)
 V1_ACCOUNT_FEATURE_SCHEMA = DataFrameSchema(
     name="v1_account_feature",
     columns=[
         ColumnSchema(name="account_id", dtype="str", nullable=False),
-        ColumnSchema(name="feature_name", dtype="str", nullable=False),
+        ColumnSchema(
+            name="feature_name",
+            dtype="str",
+            nullable=False,
+            allowed_values=set(V1_ACCOUNT_FEATURE_NAMES),
+        ),
         ColumnSchema(name="feature_value", dtype="float", nullable=False),
         ColumnSchema(name="timestamp", dtype="datetime", nullable=False),
     ],
     min_rows=0,
+    exact_columns=True,
 )
 
 

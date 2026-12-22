@@ -1,4 +1,4 @@
-# Implementation Summary: AstroML Improvements
+# Implementation Summary: AstroML Improvements 
 
 ## Overview
 

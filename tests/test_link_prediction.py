@@ -12,8 +12,10 @@ from astroml.features.graph.snapshot import Edge
 from astroml.tasks.link_prediction_task import (
     LedgerSplit,
     LinkPredictionTask,
+    assert_no_future_leakage,
     sample_negative_edges,
 )
+from astroml.validation.leakage import LeakageError
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -471,3 +473,116 @@ class TestTemporalTrainingPartition:
             losses.append(loss.item())
 
         assert losses[-1] < losses[0], "Loss should decrease over training steps"
+
+
+# ---------------------------------------------------------------------------
+# Future-leakage guard (#1187)
+# ---------------------------------------------------------------------------
+
+
+class TestFutureLeakageGuard:
+    """Future edges must never enter the training context, nor context edges the labels."""
+
+    def test_built_splits_record_their_boundary_and_respect_it(self):
+        edges = [
+            Edge(src="a", dst="b", timestamp=1),
+            Edge(src="b", dst="c", timestamp=2),
+            Edge(src="a", dst="c", timestamp=3),
+            Edge(src="c", dst="a", timestamp=4),
+        ]
+        splits = LinkPredictionTask(edges, n_future=2).build_splits()
+        assert splits
+        for split in splits:
+            assert split.boundary is not None
+            assert all(e.timestamp < split.boundary for e in split.context_edges)
+            assert all(
+                split.boundary <= e.timestamp < split.boundary + 2 for e in split.future_edges
+            )
+
+    def test_context_edge_at_boundary_is_rejected(self):
+        split = LedgerSplit(
+            context_edges=[Edge(src="a", dst="b", timestamp=5)],
+            future_edges=[Edge(src="b", dst="c", timestamp=5)],
+            node_index={"a": 0, "b": 1, "c": 2},
+            boundary=5,
+        )
+        with pytest.raises(LeakageError, match="context edge"):
+            assert_no_future_leakage(split)
+
+    def test_future_edge_before_boundary_is_rejected(self):
+        split = LedgerSplit(
+            context_edges=[Edge(src="a", dst="b", timestamp=1)],
+            future_edges=[Edge(src="b", dst="c", timestamp=4)],
+            node_index={"a": 0, "b": 1, "c": 2},
+            boundary=5,
+        )
+        with pytest.raises(LeakageError, match="future edge"):
+            assert_no_future_leakage(split)
+
+    def test_split_without_boundary_is_not_checked(self):
+        split = LedgerSplit(
+            context_edges=[Edge(src="a", dst="b", timestamp=9)],
+            future_edges=[Edge(src="b", dst="c", timestamp=1)],
+            node_index={"a": 0, "b": 1, "c": 2},
+        )
+        assert_no_future_leakage(split)
+
+    def test_train_step_refuses_a_leaked_split_before_touching_the_model(self):
+        leaked = LedgerSplit(
+            context_edges=[Edge(src="a", dst="b", timestamp=5)],
+            future_edges=[Edge(src="b", dst="c", timestamp=5)],
+            node_index={"a": 0, "b": 1, "c": 2},
+            boundary=5,
+        )
+        task = LinkPredictionTask([], n_future=1)
+        # Model, optimizer and features are None: the guard must fail first.
+        with pytest.raises(LeakageError):
+            task.train_step(None, None, leaked, None)  # type: ignore[arg-type]
+# Seeded negative sampling (#1188)
+# ---------------------------------------------------------------------------
+
+
+class TestSeededNegativeSampling:
+    """Same seed, same negatives, regardless of how many splits were sampled first."""
+
+    def _splits(self, seed: int | None):
+        task = LinkPredictionTask(_make_edges(60, max_ledger=12), n_future=2, seed=seed)
+        return task, task.build_splits()
+
+    def test_same_seed_gives_same_negatives_across_instances(self):
+        task_a, splits_a = self._splits(seed=7)
+        task_b, splits_b = self._splits(seed=7)
+        assert len(splits_a) >= 2
+        for sa, sb in zip(splits_a, splits_b):
+            assert torch.equal(task_a.sample_negatives(sa), task_b.sample_negatives(sb))
+
+    def test_negatives_for_a_split_do_not_depend_on_call_order(self):
+        task_fwd, splits = self._splits(seed=11)
+        forward = [task_fwd.sample_negatives(s) for s in splits]
+
+        task_rev, splits_rev = self._splits(seed=11)
+        reverse = [task_rev.sample_negatives(s) for s in reversed(splits_rev)]
+        reverse.reverse()
+
+        for a, b in zip(forward, reverse):
+            assert torch.equal(a, b)
+
+    def test_repeated_calls_on_the_same_split_are_identical(self):
+        task, splits = self._splits(seed=3)
+        first = task.sample_negatives(splits[0])
+        second = task.sample_negatives(splits[0])
+        assert torch.equal(first, second)
+
+    def test_different_seeds_give_different_negatives(self):
+        task_a, splits_a = self._splits(seed=1)
+        task_b, splits_b = self._splits(seed=2)
+        differs = any(
+            not torch.equal(task_a.sample_negatives(sa), task_b.sample_negatives(sb))
+            for sa, sb in zip(splits_a, splits_b)
+        )
+        assert differs
+
+    def test_unseeded_task_still_produces_valid_negatives(self):
+        task, splits = self._splits(seed=None)
+        neg = task.sample_negatives(splits[0])
+        assert neg.dim() == 2 and neg.size(0) == 2

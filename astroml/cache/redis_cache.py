@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from astroml.utils.exceptions import AstroMLError
 
+import dataclasses
 import hashlib
 import json
 import logging
@@ -105,6 +106,26 @@ class CacheStats:
             "errors": self.errors,
             "hit_rate": self.hit_rate,
         }
+
+
+def _sequence_digest(items: Any) -> str:
+    """Digest the full contents of a list, tuple or set for use in a cache key.
+
+    Dataclasses are hashed by their fields, not their ``repr``: ``Edge`` masks
+    account ids in its ``repr`` (for logging), and a masked ``repr`` would let
+    different graphs share one key. Sets are order-independent.
+    """
+    parts = []
+    for item in items:
+        is_instance = dataclasses.is_dataclass(item) and not isinstance(item, type)
+        parts.append(repr(dataclasses.astuple(item) if is_instance else item))
+    if isinstance(items, (set, frozenset)):
+        parts.sort()
+    digest = hashlib.sha256()
+    for part in parts:
+        digest.update(part.encode("utf-8"))
+        digest.update(b"\x1f")
+    return f"{len(parts)}:{digest.hexdigest()[:32]}"
 
 
 class RedisCache:
@@ -247,7 +268,7 @@ class RedisCache:
                 except (ValueError, TypeError, AttributeError, Exception) as exc:
                     logger.debug("Failed to hash DataFrame sample: %s", exc)
             elif isinstance(arg, (list, tuple, set)):
-                key_parts.append(f"list:{len(arg)}")
+                key_parts.append(f"{type(arg).__name__}:{_sequence_digest(arg)}")
             else:
                 key_parts.append(str(arg))
 
@@ -261,7 +282,7 @@ class RedisCache:
                 except (ValueError, TypeError, AttributeError, Exception) as exc:
                     logger.debug("Failed to hash kwargs DataFrame sample: %s", exc)
             elif isinstance(v, (list, tuple, set)):
-                key_parts.append(f"{k}:list:{len(v)}")
+                key_parts.append(f"{k}:{type(v).__name__}:{_sequence_digest(v)}")
             else:
                 key_parts.append(f"{k}:{v}")
 

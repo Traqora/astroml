@@ -65,6 +65,11 @@ processes. It must be an integer in `[0, 2**32 - 1]`; anything else raises
 caller's existing random state. Passing no argument keeps the documented v1
 default of `42`.
 
+For standalone model construction, `GCN(..., seed=17)` reproducibly initializes
+the weights with that seed while restoring PyTorch's previous CPU RNG state.
+The constructor accepts the same integer range; `seed=None` uses the caller's
+current PyTorch RNG state.
+
 The Hydra path (`python train.py`) uses the same utility through
 `experiment.seed` or the top-level `--seed` flag, which overrides it. NumPy
 and PyTorch are optional to the utility itself: when one is missing, the other
@@ -96,6 +101,29 @@ including the stopping epoch, so a shortened run remains inspectable.
   metrics and the best epoch. Persist the final numbers as machine-readable
   run artifacts with `astroml.artifacts.run_artifacts`
   (see [run-artifacts.md](run-artifacts.md)).
+
+## CPU inference
+
+The baseline checkpoint format supports CPU inference without CUDA or optional
+services. Load the checkpoint with `map_location="cpu"`, keep the model and
+validated input tensors on CPU, and run the model in evaluation mode:
+
+```python
+import torch
+
+from astroml.models.checkpoint import load_gcn_checkpoint
+from astroml.models.graph_input import prepare_graph_input
+
+loaded = load_gcn_checkpoint("baseline.pt", map_location="cpu")
+graph = prepare_graph_input(x.cpu(), edge_index.cpu())
+loaded.model.eval()
+with torch.no_grad():
+    log_probabilities = loaded.model(graph.x, graph.edge_index)
+```
+
+The output is a CPU tensor of shape `[N, C]` containing log-probabilities.
+Inputs must satisfy the input contract above; malformed tensors are rejected by
+`prepare_graph_input` before inference.
 
 ## Supported boundaries
 

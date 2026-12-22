@@ -193,3 +193,84 @@ def test_online_ttl_of_zero_never_expires(monkeypatch):
     clock["now"] += 10 * 365 * 24 * 3600
 
     assert online.get_online_features(["acct_0"], ["score_v1"]) == {"acct_0": {"score_v1": 0.5}}
+
+
+# --------------------------------------------------------------------------- #
+# Section 5: storage format and write semantics                                #
+# --------------------------------------------------------------------------- #
+
+
+def test_values_are_stored_as_parquet_at_the_documented_path(store):
+    store.storage.store_feature_definition(_definition("score", 1))
+    store.store_feature("score", _values(1.0, 2.0), validate_schema=False)
+
+    path = store.storage.data_path / "score_v1.parquet"
+    assert path.exists()
+    stored = pd.read_parquet(path)
+    # Index is the entity ID, and it survives the round trip.
+    assert list(stored.index) == ["acct_0", "acct_1"]
+
+
+def test_a_write_does_not_touch_other_versions(store):
+    store.storage.store_feature_definition(_definition("score", 1))
+    store.storage.store_feature_definition(_definition("score", 2))
+    store.store_feature("score", _values(1.0), validate_schema=False)
+    store.store_feature("score_v2", _values(9.0), validate_schema=False, auto_register=False)
+
+    assert store.get_feature("score_v1")["value"].tolist() == [1.0]
+    assert store.get_feature("score_v2")["value"].tolist() == [9.0]
+
+
+def test_schema_issues_are_warnings_and_the_write_still_happens(store):
+    """Pins current behaviour: every FEATURE_VALUE_SCHEMA issue is a warning.
+
+    The returned ``ValidationResult`` stays valid, so callers must read
+    ``issues`` themselves. Blocking invalid writes would be a behaviour change.
+    """
+    store.storage.store_feature_definition(_definition("score", 1))
+    empty = pd.DataFrame({"value": []}, index=pd.Index([], name="entity_id"))
+
+    result = store.store_feature("score", empty, validate_schema=True)
+
+    assert result.is_valid
+    assert any("minimum 1 required" in i.message for i in result.issues)
+    assert (store.storage.data_path / "score_v1.parquet").exists()
+
+
+def test_dry_run_validates_without_writing(store):
+    store.storage.store_feature_definition(_definition("score", 1))
+
+    store.store_feature("score", _values(1.0), dry_run=True, validate_schema=False)
+
+    assert not (store.storage.data_path / "score_v1.parquet").exists()
+    assert store.get_feature("score") is None
+
+
+# --------------------------------------------------------------------------- #
+# Section 6: freshness across instances                                        #
+# --------------------------------------------------------------------------- #
+
+
+def test_another_instance_may_serve_stale_values_until_cache_is_cleared(tmp_path):
+    path = tmp_path / "feature_store"
+    writer = FeatureStore(path, enable_parallel=False)
+    reader = FeatureStore(path, enable_parallel=False)
+    writer.storage.store_feature_definition(_definition("score", 1))
+    writer.store_feature("score", _values(1.0), validate_schema=False)
+    assert reader.get_feature("score")["value"].tolist() == [1.0]  # reader caches
+
+    writer.store_feature("score", _values(5.0), validate_schema=False)
+
+    assert reader.get_feature("score")["value"].tolist() == [1.0]  # documented staleness
+    reader.clear_cache()
+    assert reader.get_feature("score")["value"].tolist() == [5.0]
+
+
+def test_point_in_time_argument_is_accepted_but_ignored(store):
+    from datetime import datetime
+
+    store.storage.store_feature_definition(_definition("score", 1))
+    store.store_feature("score", _values(3.0), validate_schema=False)
+
+    early = store.get_feature("score", timestamp=datetime(1990, 1, 1))
+    assert early["value"].tolist() == [3.0]

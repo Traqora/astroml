@@ -1,0 +1,9 @@
+account_id,feature_name,feature_value,timestamp
+a1,asset_entropy,0.918296,2024-01-08T23:59:59
+a1,transaction_frequency,0.285714,2024-01-08T23:59:59
+a1,unique_asset_count,2.0,2024-01-08T23:59:59
+a2,asset_entropy,0.0,2024-01-08T23:59:59
+a2,transaction_frequency,0.142857,2024-01-08T23:59:59
+a2,unique_asset_count,1.0,2024-01-08T23:59:59
+a3,asset_entropy,0.0,2024-01-08T23:59:59
+a3,unique_asset_count,0.0,2024-01-08T23:59:59

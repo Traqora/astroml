@@ -299,7 +299,8 @@ class FeatureStorage:
     def _init_database(self) -> None:
         """Initialize SQLite database with required tables."""
         with sqlite3.connect(self.db_path) as conn:
-            conn.executescript("""
+            conn.executescript(
+                """
                 CREATE TABLE IF NOT EXISTS feature_definitions (
                     feature_id TEXT PRIMARY KEY,
                     name TEXT NOT NULL,
@@ -338,7 +339,45 @@ class FeatureStorage:
                 
                 CREATE INDEX IF NOT EXISTS idx_feature_definitions_status 
                     ON feature_definitions(status);
-            """)
+            """
+            )
+
+    def health_check(self) -> dict[str, Any]:
+        """Check whether the SQLite metadata database and data directory are usable.
+
+        Returns:
+            Dict with ``status`` (``"healthy"`` or ``"unhealthy"``), and for
+            each sub-check (``database``, ``data_directory``) a dict with
+            its own ``status`` and, on failure, an ``error`` message.
+        """
+        checks: dict[str, Any] = {}
+
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                conn.execute("SELECT 1").fetchone()
+            checks["database"] = {"status": "healthy", "path": str(self.db_path)}
+        except sqlite3.Error as exc:
+            checks["database"] = {
+                "status": "unhealthy",
+                "path": str(self.db_path),
+                "error": str(exc),
+            }
+
+        if self.data_path.is_dir():
+            checks["data_directory"] = {"status": "healthy", "path": str(self.data_path)}
+        else:
+            checks["data_directory"] = {
+                "status": "unhealthy",
+                "path": str(self.data_path),
+                "error": "data directory does not exist",
+            }
+
+        overall = (
+            "healthy"
+            if all(c["status"] == "healthy" for c in checks.values())
+            else "unhealthy"
+        )
+        return {"status": overall, "checks": checks}
 
     def store_feature_definition(self, feature_def: FeatureDefinition) -> None:
         """Store feature definition in database.
@@ -464,30 +503,60 @@ class FeatureStorage:
 
         return query, params
 
+    def _sidecar_path(self, feature_id: str) -> Path:
+        return self.data_path / f"{feature_id}.definition.json"
+
     def store_feature_values(
         self,
         feature_id: str,
         values: pd.DataFrame,
         metadata: dict[str, Any] | None = None,
+        definition: FeatureDefinition | None = None,
     ) -> None:
-        """Store computed feature values.
+        """Store computed feature values and their definition alongside them.
+
+        Values go to ``<feature_id>.parquet``. A sidecar
+        ``<feature_id>.definition.json`` holds the definition, the caller's
+        metadata and the row count, so the values can still be interpreted
+        without the SQLite metadata database. Parquet drops ``DataFrame.attrs``,
+        so metadata is written to the sidecar rather than to the frame.
 
         Args:
             feature_id: Feature identifier
             values: DataFrame with feature values indexed by entity
-            metadata: Additional metadata
+            metadata: Additional metadata, persisted in the sidecar
+            definition: Definition of the version being written, persisted in
+                the sidecar. Omit for legacy writers; the values file is then
+                written without a sidecar definition.
         """
-        # Store as parquet file for efficient storage and retrieval
         file_path = self.data_path / f"{feature_id}.parquet"
-
-        # Add metadata to DataFrame
-        if metadata:
-            values.attrs["metadata"] = metadata
-            values.attrs["feature_id"] = feature_id
-            values.attrs["stored_at"] = datetime.utcnow().isoformat()
-
         values.to_parquet(file_path, index=True)
+
+        sidecar = {
+            "feature_id": feature_id,
+            "stored_at": datetime.utcnow().isoformat(),
+            "row_count": int(len(values)),
+            "metadata": metadata or {},
+            "definition": definition.to_dict() if definition is not None else None,
+        }
+        self._sidecar_path(feature_id).write_text(
+            json.dumps(sidecar, indent=2, sort_keys=True, default=str), encoding="utf-8"
+        )
         logger.info(f"Stored {len(values)} feature values for {feature_id}")
+
+    def read_feature_sidecar(self, feature_id: str) -> dict[str, Any] | None:
+        """Return the sidecar written with a version's values, or None if absent."""
+        path = self._sidecar_path(feature_id)
+        if not path.exists():
+            return None
+        return json.loads(path.read_text(encoding="utf-8"))
+
+    def read_feature_definition_from_values(self, feature_id: str) -> FeatureDefinition | None:
+        """Rebuild a version's definition from its sidecar, without the SQLite database."""
+        sidecar = self.read_feature_sidecar(feature_id)
+        if not sidecar or not sidecar.get("definition"):
+            return None
+        return FeatureDefinition.from_dict(sidecar["definition"])
 
     def get_feature_values(
         self,
@@ -1171,7 +1240,9 @@ class FeatureStore:
 
         # Store values if not dry run
         if not dry_run:
-            self.storage.store_feature_values(feature_def.feature_id, values, metadata)
+            self.storage.store_feature_values(
+                feature_def.feature_id, values, metadata, definition=feature_def
+            )
 
             # Invalidate cache entry so the next read fetches fresh data.
             with self._cache_lock:
@@ -1625,6 +1696,57 @@ class FeatureStore:
             self._value_cache.clear()
             self._current_cache_size_bytes = 0
         logger.info("Feature cache cleared")
+
+    def health_check(self) -> dict[str, Any]:
+        """Check whether the feature store's backends are reachable and usable (#1183).
+
+        Aggregates the metadata-storage health check (SQLite connectivity
+        and the on-disk data directory) with lightweight reachability
+        checks on the online and offline stores, plus the current cache
+        stats. Never raises: a failing sub-check is reported as
+        ``"unhealthy"`` with an ``error`` message rather than propagating
+        the underlying exception, so a caller can surface this as an
+        API/monitoring endpoint without a try/except of its own.
+
+        Returns:
+            Dict with ``status`` (``"healthy"`` or ``"unhealthy"``), a
+            ``checks`` dict keyed by backend name, and a ``cache`` dict
+            with the current :meth:`get_cache_stats` output.
+        """
+        storage_health = self.storage.health_check()
+        checks: dict[str, Any] = dict(storage_health["checks"])
+
+        try:
+            # No online store currently exposes a dedicated ping; its
+            # presence and class name are the extent of what can be
+            # checked generically across backends.
+            checks["online_store"] = {
+                "status": "healthy" if self.online_store is not None else "unhealthy",
+                "backend": type(self.online_store).__name__,
+            }
+        except Exception as exc:  # pragma: no cover - defensive
+            checks["online_store"] = {"status": "unhealthy", "error": str(exc)}
+
+        try:
+            offline_ok = self.offline_store.storage_path.is_dir()
+            checks["offline_store"] = {
+                "status": "healthy" if offline_ok else "unhealthy",
+                "path": str(self.offline_store.storage_path),
+            }
+        except Exception as exc:  # pragma: no cover - defensive
+            checks["offline_store"] = {"status": "unhealthy", "error": str(exc)}
+
+        overall = (
+            "healthy"
+            if all(c.get("status") == "healthy" for c in checks.values())
+            else "unhealthy"
+        )
+
+        return {
+            "status": overall,
+            "checks": checks,
+            "cache": self.get_cache_stats(),
+        }
 
     def get_cache_stats(self) -> dict[str, Any]:
         """Return cache statistics including hit/miss/eviction metrics.

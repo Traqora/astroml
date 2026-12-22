@@ -21,6 +21,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
 import torch
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -30,6 +31,7 @@ from .db.session import get_session
 from .features.graph.snapshot import Edge
 from .features.graph_validation import validate_graph
 from .tasks.link_prediction_task import LinkPredictionTask
+from .utils.exceptions import AstroMLError
 from .training.temporal_split import temporal_graph_split
 
 logger = logging.getLogger(__name__)
@@ -83,7 +85,11 @@ def generate_sample_ledgers(
     asset_codes = [f"ASSET{i}" for i in range(num_assets)]
     assets = []
     for code in asset_codes:
-        asset = Asset(code=code, issuer="GBRPYHIL2CI3WHZDTOOQFC6EB4RRJC3XNSOLXAUJVLW7IJVUFSZ7ZZXZ")
+        asset = Asset(
+            asset_type="credit_alphanum4",
+            asset_code=code,
+            asset_issuer="GBRPYHIL2CI3WHZDTOOQFC6EB4RRJC3XNSOLXAUJVLW7IJVUFSZ7ZZXZ",
+        )
         session.add(asset)
         assets.append(asset)
     session.commit()
@@ -93,7 +99,7 @@ def generate_sample_ledgers(
     accounts = []
     for account_id in account_ids:
         account = Account(
-            id=account_id,
+            account_id=account_id,
             balance=1000.0,
             sequence=0,
             flags=0,
@@ -136,6 +142,8 @@ def generate_sample_ledgers(
                 source_account=src_account,
                 created_at=ledger.closed_at,
                 fee=100,
+                operation_count=1,
+                successful=True,
                 memo=f"sample_txn_{txn_idx}",
             )
             session.add(txn)
@@ -145,13 +153,13 @@ def generate_sample_ledgers(
             asset = random.choice(assets)
             operation = Operation(
                 transaction_hash=txn.hash,
-                ledger_sequence=ledger_seq,
+                application_order=1,
                 type="payment",
                 source_account=src_account,
                 destination_account=dst_account,
                 amount=random.uniform(1, 100),
-                asset_code=asset.code,
-                asset_issuer=asset.issuer,
+                asset_code=asset.asset_code,
+                asset_issuer=asset.asset_issuer,
                 created_at=ledger.closed_at,
             )
             session.add(operation)
@@ -183,9 +191,7 @@ def build_sample_graph(
         edge = Edge(
             src=op.source_account,
             dst=op.destination_account,
-            timestamp=op.created_at.timestamp(),
-            asset=op.asset_code,
-            amount=float(op.amount),
+            timestamp=int(op.created_at.timestamp()),
         )
         edges.append(edge)
 
@@ -196,7 +202,13 @@ def build_sample_graph(
 
     # Validate graph
     try:
-        stats = validate_graph(edges, node_index)
+        # The sample generator can repeat a (source, target) pair; the validator
+        # rejects duplicate pairs, so keep the first occurrence of each.
+        unique_pairs = list(dict.fromkeys((e.src, e.dst) for e in edges))
+        edge_frame = pd.DataFrame(
+            {"source": [src for src, _ in unique_pairs], "target": [dst for _, dst in unique_pairs]}
+        )
+        stats = validate_graph(edge_frame, set(node_index))
         logger.info(f"Graph validation: {stats}")
     except AstroMLError as e:
         logger.warning(f"Graph validation warning: {e}")
@@ -206,59 +218,80 @@ def build_sample_graph(
 
 def train_baseline_model(
     edges: list[Edge],
-    node_index: dict,
-    config: BenchmarkConfig | None = None,
+    node_index: dict[str, int],
+    config: BenchmarkConfig,
 ) -> BenchmarkResult:
-    """Train a baseline link prediction model.
+    """Train a LinkPredictor over the temporal windows of *edges*.
 
-    Returns:
-        BenchmarkResult with training metrics
+    Node features are not part of the sample pipeline, so each node gets a
+    seeded random feature vector of width ``FEATURE_DIM``. The result's notes
+    say so.
     """
-    logger.info("Training baseline link prediction model...")
+    import resource
+    import sys as _sys
+    import time as _time
 
-    if config is None:
-        config = BenchmarkConfig(
-            model_name="LinkPredictor",
-            model_params={"hidden_dim": 64, "num_layers": 2},
-            epochs=QuickStartConfig.TRAIN_EPOCHS,
-            batch_size=QuickStartConfig.BATCH_SIZE,
-            learning_rate=QuickStartConfig.LEARNING_RATE,
-            random_seed=QuickStartConfig.RANDOM_SEED,
-        )
+    from .models.link_prediction import LinkPredictor
 
-    # Set seeds for reproducibility
-    set_random_seeds(config.random_seed)
+    feature_dim = 8
+    device = torch.device("cpu")
+    task = LinkPredictionTask(edges, n_future=10, seed=config.random_seed)
+    splits = task.build_splits()
+    if not splits:
+        raise AstroMLError("No (context, future) windows could be built from the sample edges")
 
-    # Split edges temporally
-    split_result = temporal_graph_split(
-        edges,
-        train_ratio=0.8,
-        time_attr="timestamp",
-    )
+    gen = torch.Generator().manual_seed(config.random_seed)
+    node_features = torch.randn(len(node_index), feature_dim, generator=gen, device=device)
 
-    train_edges = split_result.train_edges
-    test_edges = split_result.test_edges
+    model = LinkPredictor(
+        input_dim=feature_dim,
+        hidden_dims=list(config.model_params.get("hidden_dims", [16])),
+        embedding_dim=int(config.model_params.get("embedding_dim", 16)),
+        decoder="dot",
+    ).to(device)
+    optimizer = torch.optim.Adam(model.parameters(), lr=config.learning_rate)
 
-    logger.info(f"Split: {len(train_edges)} train edges, {len(test_edges)} test edges")
+    train_losses: list[float] = []
+    started = _time.monotonic()
+    for _epoch in range(config.epochs):
+        epoch_losses = [
+            task.train_step(model, optimizer, split, node_features) for split in splits
+        ]
+        train_losses.append(sum(epoch_losses) / len(epoch_losses))
+    train_time = _time.monotonic() - started
 
-    # Create task and train
-    task = LinkPredictionTask(
-        context_edges=train_edges,
-        future_edges=test_edges,
-        node_index=node_index,
+    per_split = [task.evaluate(model, split, node_features) for split in splits]
+    metrics = {
+        name: sum(m[name] for m in per_split) / len(per_split)
+        for name in per_split[0]
+    }
+
+    max_rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    peak_memory_mb = max_rss / (1024 * 1024) if _sys.platform == "darwin" else max_rss / 1024
+
+    return BenchmarkResult(
+        model_name=config.model_name,
         model_params=config.model_params,
-        device=config.device,
+        timestamp=_time.time(),
+        device=str(device),
+        random_seed=config.random_seed,
+        total_nodes=len(node_index),
+        total_edges=len(edges),
+        train_nodes=len(node_index),
+        val_nodes=0,
+        test_nodes=0,
+        train_time=train_time,
+        epochs_trained=config.epochs,
+        best_epoch=int(min(range(len(train_losses)), key=lambda i: train_losses[i])),
+        train_losses=train_losses,
+        val_losses=[],
+        metrics=metrics,
+        peak_memory_mb=peak_memory_mb,
+        notes=(
+            f"{len(splits)} temporal windows; node features are seeded random "
+            f"vectors (dim {feature_dim}); no validation split."
+        ),
     )
-
-    result = task.train(
-        epochs=config.epochs,
-        batch_size=config.batch_size,
-        learning_rate=config.learning_rate,
-    )
-
-    logger.info(f"Training complete. Best metrics: {result.metrics}")
-
-    return result
 
 
 def save_benchmark_config(

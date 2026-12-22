@@ -758,6 +758,10 @@ def iter_window_bounds(
     while start < t_now:
         end = min(start + win_delta, t_now)
         yield WindowBounds(index=index, start=start, end=end, is_final=end >= t_now)
+        start += step_delta
+        index += 1
+
+
 def _iter_window_slices(
     t0: datetime,
     t_now: datetime,
@@ -1401,12 +1405,6 @@ def parallel_build_snapshots(
     windows_args: list[tuple[int, datetime, datetime, int, datetime]] = [
         (bounds.index, bounds.start, bounds.end, chunk_size, t_now)
         for bounds in iter_window_bounds(t0, t_now, window, step)
-    # Pre-compute all window arguments; a zero-width range is one empty window.
-    windows_args: list[tuple[int, datetime, datetime, int, datetime]] = [
-        (index, window_start, window_end, chunk_size, t_now)
-        for index, window_start, window_end in _iter_window_slices(
-            t0, t_now, win_delta, step_delta
-        )
     ]
 
     if not windows_args:

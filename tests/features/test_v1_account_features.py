@@ -5,6 +5,8 @@ from astroml.features import (
     compute_incoming_outgoing_transaction_counts,
     compute_transaction_frequency,
 )
+from astroml.features import compute_transaction_frequency
+from astroml.features.feature_store import FeatureDefinition, FeatureStore, FeatureType
 from astroml.features.schema_validation import (
     V1_ACCOUNT_FEATURE_COLUMNS,
     V1_ACCOUNT_FEATURE_SCHEMA,
@@ -146,3 +148,100 @@ def test_directional_counts_empty_input_needs_explicit_snapshot_time():
     assert list(result.columns) == list(V1_ACCOUNT_FEATURE_COLUMNS)
     with pytest.raises(ValueError, match="cannot infer snapshot_time"):
         compute_incoming_outgoing_transaction_counts(empty)
+def test_v1_store_rejects_extra_feature_columns(tmp_path):
+    store = FeatureStore(tmp_path / "feature_store", enable_parallel=False)
+    values = pd.DataFrame(
+        {
+            "account_id": ["acct_0"],
+            "feature_name": ["incoming_transaction_count"],
+            "feature_value": [2.0],
+            "timestamp": pd.to_datetime(["2024-01-08"]),
+            "unexpected": ["bad"],
+        }
+    )
+
+    result = store.store_feature("account_features", values)
+
+    assert not result.is_valid
+    assert any(issue.column == "__columns__" for issue in result.errors)
+    assert store.storage.get_feature_values("account_features_v1") is None
+
+
+def test_v1_store_rejects_null_feature_value(tmp_path):
+    store = FeatureStore(tmp_path / "feature_store", enable_parallel=False)
+    values = pd.DataFrame(
+        {
+            "account_id": ["acct_0"],
+            "feature_name": ["outgoing_transaction_count"],
+            "feature_value": [None],
+            "timestamp": pd.to_datetime(["2024-01-08"]),
+        }
+    )
+
+    result = store.store_feature("account_features", values)
+
+    assert not result.is_valid
+    assert any(issue.column == "feature_value" for issue in result.errors)
+def test_read_v1_features_by_account_and_snapshot(tmp_path):
+    store = FeatureStore(tmp_path / "feature_store", enable_parallel=False)
+    store.storage.store_feature_definition(
+        FeatureDefinition(
+            name="account_features",
+            description="V1 account features",
+            feature_type=FeatureType.NUMERIC,
+            version=1,
+        )
+    )
+    values = pd.DataFrame(
+        {
+            "account_id": ["a1", "a1", "a2"],
+            "feature_name": [
+                "incoming_transaction_count",
+                "outgoing_transaction_count",
+                "incoming_transaction_count",
+            ],
+            "feature_value": [2.0, 1.0, 3.0],
+            "timestamp": pd.to_datetime(["2024-01-08", "2024-01-08", "2024-01-09"]),
+        }
+    )
+    store.storage.store_feature_values("account_features_v1", values)
+
+    result = store.get_features_by_account_snapshot(
+        "account_features",
+        "a1",
+        "2024-01-08",
+    )
+
+    assert result is not None
+    assert result["account_id"].tolist() == ["a1", "a1"]
+    assert result["feature_value"].tolist() == [2.0, 1.0]
+
+
+def test_read_v1_features_for_unknown_snapshot_returns_empty(tmp_path):
+    store = FeatureStore(tmp_path / "feature_store", enable_parallel=False)
+    store.storage.store_feature_definition(
+        FeatureDefinition(
+            name="account_features",
+            description="V1 account features",
+            feature_type=FeatureType.NUMERIC,
+            version=1,
+        )
+    )
+    values = pd.DataFrame(
+        {
+            "account_id": ["a1"],
+            "feature_name": ["incoming_transaction_count"],
+            "feature_value": [2.0],
+            "timestamp": pd.to_datetime(["2024-01-08"]),
+        }
+    )
+    store.storage.store_feature_values("account_features_v1", values)
+
+    result = store.get_features_by_account_snapshot(
+        "account_features",
+        "a1",
+        "2024-01-09",
+    )
+
+    assert result is not None
+    assert result.empty

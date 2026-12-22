@@ -1,0 +1,26 @@
+{
+  "operation_type": "create_account",
+  "expand_hops": false,
+  "operation": {
+    "id": "4294967304192",
+    "type": "create_account",
+    "source_account": "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "account": "GCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC",
+    "starting_balance": "1000.0",
+    "created_at": "2024-01-15T12:35:00Z",
+    "transaction_hash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  },
+  "expected": [
+    {
+      "transaction_hash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "ledger_sequence": 1000,
+      "operation_id": 4294967304192,
+      "hop_index": 0,
+      "sender": "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "receiver": "GCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC",
+      "asset": "UNKNOWN",
+      "amount": 1000.0,
+      "timestamp": "2024-01-15T12:35:00+00:00"
+    }
+  ]
+}

@@ -1,0 +1,33 @@
+{
+  "operation_type": "path_payment_strict_receive",
+  "expand_hops": true,
+  "operation": {
+    "id": "4307852218368",
+    "type": "path_payment_strict_receive",
+    "source_account": "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "to": "GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+    "source_asset_type": "native",
+    "source_amount": "20.0",
+    "asset_type": "credit_alphanum4",
+    "asset_code": "USDC",
+    "asset_issuer": "GIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII",
+    "destination_amount": "19.5",
+    "amount": "19.5",
+    "path": [],
+    "created_at": "2024-01-15T13:05:00Z",
+    "transaction_hash": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+  },
+  "expected": [
+    {
+      "transaction_hash": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "ledger_sequence": 1003,
+      "operation_id": 4307852218368,
+      "hop_index": 0,
+      "sender": "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "receiver": "GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+      "asset": "XLM",
+      "amount": 20.0,
+      "timestamp": "2024-01-15T13:05:00+00:00"
+    }
+  ]
+}

@@ -224,6 +224,7 @@ class DataFrameSchema:
     required_columns: set[str] = field(default_factory=set)
     min_rows: int | None = None
     max_rows: int | None = None
+    exact_columns: bool = False
 
     def __post_init__(self) -> None:
         """Initialize required columns from column definitions."""
@@ -248,6 +249,14 @@ class DataFrameSchema:
             result.add_error(
                 "__row_count__", f"DataFrame has {row_count} rows, maximum {self.max_rows} allowed"
             )
+
+        if self.exact_columns:
+            unexpected_columns = set(df.columns) - {column.name for column in self.columns}
+            if unexpected_columns:
+                result.add_error(
+                    "__columns__",
+                    f"Unexpected columns: {sorted(unexpected_columns)}",
+                )
 
         # Check required columns
         missing_columns = self.required_columns - set(df.columns)
@@ -326,6 +335,7 @@ V1_ACCOUNT_FEATURE_SCHEMA = DataFrameSchema(
         ColumnSchema(name="timestamp", dtype="datetime", nullable=False),
     ],
     min_rows=0,
+    exact_columns=True,
 )
 
 

@@ -49,7 +49,7 @@ import bisect
 import logging
 import time
 import uuid
-from collections.abc import Generator, Iterator, Sequence
+from collections.abc import Generator, Iterator, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -151,6 +151,20 @@ def _invalid_window_bounds_error(start_ts: int, end_ts: int) -> SnapshotWindowEr
     )
 
 
+def _invalid_datetime_window_bounds_error(t0: datetime, t_now: datetime) -> SnapshotWindowError:
+    return SnapshotWindowError(
+        ProblemDetail(
+            type=f"{_PROBLEM_TYPE_BASE}/invalid-window-bounds",
+            title="Invalid snapshot window bounds",
+            status=400,
+            detail=(
+                "t0 must be <= t_now "
+                f"(got t0={t0.isoformat()}, t_now={t_now.isoformat()})"
+            ),
+        )
+    )
+
+
 def _invalid_day_count_error(days: int) -> SnapshotWindowError:
     return SnapshotWindowError(
         ProblemDetail(
@@ -220,15 +234,111 @@ def _mask_account_id(value: str) -> str:
 class Edge:
     src: str
     dst: str
-    # Epoch seconds for efficient comparisons; can be any monotonic numeric timestamp
+    # Epoch seconds for efficient comparisons; can be any monotonic numeric timestamp.
     timestamp: int
+    asset: str = "UNKNOWN"
+    amount: float | None = None
 
     def __repr__(self) -> str:
         """Mask src/dst so accidentally logging an Edge can't leak account ids."""
         return (
             f"Edge(src={_mask_account_id(self.src)!r}, "
-            f"dst={_mask_account_id(self.dst)!r}, timestamp={self.timestamp!r})"
+            f"dst={_mask_account_id(self.dst)!r}, timestamp={self.timestamp!r}, "
+            f"asset={self.asset!r}, amount={self.amount!r})"
         )
+
+
+def _epoch_seconds(moment: datetime) -> int:
+    """Epoch seconds for a database timestamp.
+
+    ``normalized_transactions.timestamp`` is naive UTC by convention. Calling
+    ``datetime.timestamp()`` on a naive datetime interprets it in the host's
+    local timezone, so the same row produced different edge timestamps on
+    hosts with different ``TZ`` settings. Attaching UTC first makes the
+    conversion a property of the data instead.
+    """
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return int(moment.timestamp())
+
+
+def _row_value(row: Any, name: str) -> Any:
+    if isinstance(row, Mapping):
+        return row.get(name)
+    return getattr(row, name, None)
+
+
+def payment_edge(
+    sender: str | None,
+    receiver: str | None,
+    timestamp: datetime | None,
+    asset: str | None = None,
+    amount: float | None = None,
+) -> Edge | None:
+    """Build the graph edge for one normalized payment row, if it is one.
+
+    The rules that define the graph live here rather than only in each SQL
+    query, so a caller that hands over rows directly gets the same graph:
+
+    * no receiver -> ``None``: a contract call or similar is not a payment;
+    * sender == receiver -> ``None``: self-payments are not edges (a self-loop
+      makes degree-based features lie);
+        * otherwise a directed ``sender -> receiver`` edge stamped with the
+            ledger close time as UTC epoch seconds and carrying its canonical asset.
+
+    Args:
+        sender: Source account address.
+        receiver: Destination account address, or None.
+        timestamp: Ledger close time (naive UTC or timezone-aware).
+        asset: Canonical asset identity, or None for legacy rows without one.
+        amount: Normalized transfer amount when available.
+
+    Returns:
+        The edge, or ``None`` when the row does not describe a payment
+        between two distinct accounts.
+
+    Raises:
+        ValueError: ``sender`` is missing/blank, ``receiver`` or asset is
+            blank, the asset is non-string, or ``timestamp`` is missing.
+    """
+    if sender is None or not str(sender).strip():
+        raise ValueError("payment row has no sender")
+    if receiver is not None and not str(receiver).strip():
+        raise ValueError("payment row has a blank receiver")
+    if receiver is None or sender == receiver:
+        return None
+    if timestamp is None:
+        raise ValueError("payment row has no timestamp")
+    if asset is not None and (not isinstance(asset, str) or not asset.strip()):
+        raise ValueError("payment row has an invalid asset")
+    return Edge(
+        src=sender,
+        dst=receiver,
+        timestamp=_epoch_seconds(timestamp),
+        asset=asset or "UNKNOWN",
+        amount=amount,
+    )
+
+
+def edges_from_payment_rows(rows: Iterator[Any]) -> Iterator[Edge]:
+    """Yield the payment edges of ``rows``, in the order the rows arrive.
+
+    Rows may be ORM objects, SQLAlchemy rows or mappings carrying
+    ``sender``, ``receiver`` and ``timestamp`` and optionally ``asset`` and
+    ``amount``. Older rows without asset identity use ``UNKNOWN``. Non-payment
+    rows are skipped (see :func:`payment_edge`); malformed ones raise
+    ``ValueError`` rather than silently disappearing.
+    """
+    for row in rows:
+        edge = payment_edge(
+            _row_value(row, "sender"),
+            _row_value(row, "receiver"),
+            _row_value(row, "timestamp"),
+            _row_value(row, "asset"),
+            _row_value(row, "amount"),
+        )
+        if edge is not None:
+            yield edge
 
 
 class SnapshotOrderingError(ValueError):
@@ -278,14 +388,22 @@ def validate_temporal_order(edges: Sequence[Edge], *, context: str = "edges") ->
 def _ensure_sorted_by_ts(edges: Sequence[Edge]) -> list[Edge]:
     """Return ``edges`` in the canonical temporal order — issue #732.
 
-    Sorted by ``(timestamp, src, dst)`` and not by timestamp alone: several
-    operations share a ledger's timestamp, and sorting on the timestamp alone
-    left the order within each group of ties up to the caller's input order, so
-    the same set of edges could produce two different sequences.  Adding the
-    endpoints makes the result a property of the edges rather than of how they
-    arrived.
+    Sorted by ``(timestamp, src, dst, asset, amount)`` and not by timestamp
+    alone: operations share timestamps and endpoints, so those attributes are
+    included to make the sequence a property of the edges rather than of how
+    they arrived.
     """
-    return sorted(edges, key=lambda e: (e.timestamp, e.src, e.dst))
+    return sorted(
+        edges,
+        key=lambda e: (
+            e.timestamp,
+            e.src,
+            e.dst,
+            e.asset,
+            e.amount is not None,
+            e.amount if e.amount is not None else 0.0,
+        ),
+    )
 
 
 @cached_graph_snapshot(ttl_seconds=1800)
@@ -405,6 +523,26 @@ class SnapshotWindow:
             A :class:`SnapshotLineage` describing this window.
         """
         return snapshot_lineage(self, snapshot_id=snapshot_id, seed=seed)
+
+    def stable_node_ids(self) -> tuple[str, ...]:
+        """Canonical node ids, sorted and deduplicated (#1156).
+
+        The window's ``nodes`` set is unordered; this is the deterministic
+        sequence to persist or to align a feature matrix against.
+        """
+        from .node_ids import account_node_ids
+
+        return account_node_ids(self.nodes)
+
+    def node_index(self) -> dict[str, int]:
+        """Deterministic ``node id -> row index`` mapping for this window.
+
+        Sorted by node id, so the same node set always produces the same
+        mapping regardless of row order or window index.
+        """
+        from .node_ids import NodeIndex
+
+        return NodeIndex.from_addresses(self.nodes).as_dict()
 
 
 @dataclass(frozen=True)
@@ -548,6 +686,110 @@ def _parse_window_size(window: str) -> timedelta:
     if unit == "s":
         return timedelta(seconds=value)
     raise _unknown_window_unit_error(window, unit)
+
+
+@dataclass(frozen=True)
+class WindowBounds:
+    """One window of the snapshot series, with its boundary semantics.
+
+    ``[start, end)`` for every window except the last, whose ``end`` is
+    ``t_now`` itself and is included. ``is_final`` is what distinguishes the
+    two, so a consumer never has to re-derive it from the timestamps.
+
+    Adjacent non-overlapping windows share an endpoint: window N's ``end`` is
+    window N+1's ``start``, and a row at exactly that instant belongs to
+    window N+1 only (see :func:`_end_bound_filter`). Rolling windows
+    (``step < window``) deliberately overlap.
+    """
+
+    index: int
+    start: datetime
+    end: datetime
+    is_final: bool
+
+    def contains(self, moment: datetime) -> bool:
+        """Whether ``moment`` falls inside this window's bounds."""
+        if moment < self.start:
+            return False
+        return moment <= self.end if self.is_final else moment < self.end
+
+
+def iter_window_bounds(
+    t0: datetime,
+    t_now: datetime,
+    window: str,
+    step: str | None = None,
+) -> Iterator[WindowBounds]:
+    """Yield the window bounds of a snapshot series, in order.
+
+    This is the single definition every DB-backed builder uses:
+
+    * the first window starts at ``t0``;
+    * each window is ``[start, end)``, except the last, which ends at
+      ``t_now`` and includes it;
+    * the final window may be shorter than ``window`` -- it is clamped to
+      ``t_now``, never padded;
+    * ``step`` defaults to ``window`` (non-overlapping tiling); a smaller
+      step produces rolling, overlapping windows;
+    * a zero-width range (``t0 == t_now``) has no windows, and
+      ``t0 > t_now`` is rejected rather than silently yielding nothing.
+
+    Args:
+        t0: Start of the first window.
+        t_now: End of the last window.
+        window: Window size, e.g. ``'7d'``, ``'24h'``, ``'3600s'``.
+        step: Slide step; defaults to ``window``.
+
+    Yields:
+        :class:`WindowBounds` with increasing ``index``.
+
+    Raises:
+        SnapshotWindowError: ``t0 > t_now``.
+        ValueError: ``window`` or ``step`` is malformed or not positive.
+    """
+    win_delta = _parse_window_size(window)
+    step_delta = _parse_window_size(step) if step else win_delta
+
+    if t0 > t_now:
+        raise _invalid_datetime_window_bounds_error(t0, t_now)
+
+    start = t0
+    index = 0
+    while start < t_now:
+        end = min(start + win_delta, t_now)
+        yield WindowBounds(index=index, start=start, end=end, is_final=end >= t_now)
+        start += step_delta
+        index += 1
+
+
+def _iter_window_slices(
+    t0: datetime,
+    t_now: datetime,
+    win_delta: timedelta,
+    step_delta: timedelta,
+) -> Iterator[tuple[int, datetime, datetime]]:
+    """Yield ``(index, start, end)`` for a snapshot series.
+
+    A zero-width range (``t0 == t_now``) is a real, empty window rather than
+    no windows at all: it yields exactly one slice whose bounds are equal.
+    Callers that index the first window (or persist one row per window) then
+    get a valid empty snapshot instead of ``StopIteration`` / an empty list
+    they have to special-case. An inverted range still yields nothing.
+    """
+    if win_delta <= timedelta(0) or step_delta <= timedelta(0):
+        raise ValueError("win_delta and step_delta must be positive")
+
+    if t0 == t_now:
+        yield 0, t0, t_now
+        return
+
+    index = 0
+    start = t0
+    while start < t_now:
+        end = min(start + win_delta, t_now)
+        yield index, start, end
+        start += step_delta
+        index += 1
 
 
 def _snapshot_ordering() -> tuple:
@@ -705,8 +947,8 @@ def iter_db_snapshot_edges(
 
         session = get_session()
 
-    win_delta = _parse_window_size(window)
-    step_delta = _parse_window_size(step) if step else win_delta
+    if chunk_size is None or chunk_size <= 0:
+        chunk_size = DEFAULT_STREAM_CHUNK_SIZE
 
     if t_now is None:
         t_now = datetime.now(timezone.utc)
@@ -722,21 +964,18 @@ def iter_db_snapshot_edges(
     if t0.tzinfo is None:
         t0 = t0.replace(tzinfo=timezone.utc)
 
-    window_start = t0
-    index = 0
-
-    while window_start < t_now:
-        window_end = min(window_start + win_delta, t_now)
-
+    for bounds in iter_window_bounds(t0, t_now, window, step):
         result = session.execute(
             select(
                 NormalizedTransaction.sender,
                 NormalizedTransaction.receiver,
                 NormalizedTransaction.timestamp,
+                NormalizedTransaction.asset,
+                NormalizedTransaction.amount,
             )
             .where(
-                NormalizedTransaction.timestamp >= _naive_utc_bound(window_start),
-                _end_bound_filter(NormalizedTransaction.timestamp, window_end, t_now),
+                NormalizedTransaction.timestamp >= _naive_utc_bound(bounds.start),
+                _end_bound_filter(NormalizedTransaction.timestamp, bounds.end, t_now),
                 NormalizedTransaction.receiver.isnot(None),
                 NormalizedTransaction.sender != NormalizedTransaction.receiver,
             )
@@ -747,20 +986,12 @@ def iter_db_snapshot_edges(
         )
 
         def _edges_iter(_result=result) -> Iterator[Edge]:
-            for row in _result:
-                yield Edge(
-                    src=row.sender,
-                    dst=row.receiver,
-                    timestamp=int(row.timestamp.timestamp()),
-                )
+            yield from edges_from_payment_rows(iter(_result))
 
         yield (
-            SnapshotMeta(index=index, start=window_start, end=window_end),
+            SnapshotMeta(index=bounds.index, start=bounds.start, end=bounds.end),
             _edges_iter(),
         )
-
-        window_start += step_delta
-        index += 1
 
 
 def _build_snapshot_window(
@@ -790,6 +1021,11 @@ def _build_snapshot_window(
     from astroml.db.schema import NormalizedTransaction
     from astroml.db.session import get_session
 
+    if chunk_size is None or chunk_size <= 0:
+        # SQLAlchemy rejects yield_per(0); an empty/misconfigured chunk size
+        # must not turn an otherwise empty window into a crash.
+        chunk_size = DEFAULT_STREAM_CHUNK_SIZE
+
     build_started = time.perf_counter()
     attempt = 0
     while True:
@@ -801,6 +1037,8 @@ def _build_snapshot_window(
                     NormalizedTransaction.sender,
                     NormalizedTransaction.receiver,
                     NormalizedTransaction.timestamp,
+                    NormalizedTransaction.asset,
+                    NormalizedTransaction.amount,
                 )
                 .where(
                     NormalizedTransaction.timestamp >= _naive_utc_bound(window_start),
@@ -808,18 +1046,13 @@ def _build_snapshot_window(
                     NormalizedTransaction.receiver.isnot(None),
                     NormalizedTransaction.sender != NormalizedTransaction.receiver,
                 )
-                .order_by(NormalizedTransaction.timestamp)
+                .order_by(*_snapshot_ordering())
             )
 
             edges: list[Edge] = []
             nodes: set[str] = set()
 
-            for row in result.yield_per(chunk_size):
-                edge = Edge(
-                    src=row.sender,
-                    dst=row.receiver,
-                    timestamp=int(row.timestamp.timestamp()),
-                )
+            for edge in edges_from_payment_rows(result.yield_per(chunk_size)):
                 edges.append(edge)
                 nodes.add(edge.src)
                 nodes.add(edge.dst)
@@ -971,9 +1204,6 @@ def iter_db_snapshots(
 
         session = get_session()
 
-    win_delta = _parse_window_size(window)
-    step_delta = _parse_window_size(step) if step else win_delta
-
     if chunk_size is None or chunk_size <= 0:
         chunk_size = 100_000
 
@@ -992,8 +1222,7 @@ def iter_db_snapshots(
     if t0.tzinfo is None:
         t0 = t0.replace(tzinfo=timezone.utc)
 
-    window_start = t0
-    index = 0
+    bounds_iter = iter_window_bounds(t0, t_now, window, step)
 
     if workers > 1 and not session_provided:
         session.close()
@@ -1003,20 +1232,22 @@ def iter_db_snapshots(
         next_index_to_yield = 0
 
         with ThreadPoolExecutor(max_workers=workers) as executor:
-            while window_start < t_now or futures:
-                while window_start < t_now and len(futures) < workers:
-                    window_end = min(window_start + win_delta, t_now)
-                    future = executor.submit(
+            exhausted = False
+            while not exhausted or futures:
+                while not exhausted and len(futures) < workers:
+                    try:
+                        bounds = next(bounds_iter)
+                    except StopIteration:
+                        exhausted = True
+                        break
+                    futures[bounds.index] = executor.submit(
                         _build_snapshot_window_with_retry,
-                        index,
-                        window_start,
-                        window_end,
+                        bounds.index,
+                        bounds.start,
+                        bounds.end,
                         chunk_size,
                         t_now,
                     )
-                    futures[index] = future
-                    window_start += step_delta
-                    index += 1
 
                 if not futures:
                     break
@@ -1034,17 +1265,17 @@ def iter_db_snapshots(
 
         return
 
-    while window_start < t_now:
-        window_end = min(window_start + win_delta, t_now)
-
+    for bounds in bounds_iter:
         result = session.execute(
             select(
                 NormalizedTransaction.sender,
                 NormalizedTransaction.receiver,
                 NormalizedTransaction.timestamp,
+                NormalizedTransaction.asset,
+                NormalizedTransaction.amount,
             ).where(
-                NormalizedTransaction.timestamp >= _naive_utc_bound(window_start),
-                _end_bound_filter(NormalizedTransaction.timestamp, window_end, t_now),
+                NormalizedTransaction.timestamp >= _naive_utc_bound(bounds.start),
+                _end_bound_filter(NormalizedTransaction.timestamp, bounds.end, t_now),
                 NormalizedTransaction.receiver.isnot(None),
                 NormalizedTransaction.sender != NormalizedTransaction.receiver,
             )
@@ -1058,12 +1289,7 @@ def iter_db_snapshots(
 
         # Stream rows in chunks to keep the working set bounded even for long
         # windows. This avoids pulling the full result set into memory at once.
-        for row in result.yield_per(chunk_size):
-            edge = Edge(
-                src=row.sender,
-                dst=row.receiver,
-                timestamp=int(row.timestamp.timestamp()),
-            )
+        for edge in edges_from_payment_rows(result.yield_per(chunk_size)):
             edges.append(edge)
             nodes.add(edge.src)
             nodes.add(edge.dst)
@@ -1071,17 +1297,14 @@ def iter_db_snapshots(
         del result  # Issue #546 — drop cursor buffers before the next window.
 
         window = SnapshotWindow(
-            index=index,
-            start=window_start,
-            end=window_end,
+            index=bounds.index,
+            start=bounds.start,
+            end=bounds.end,
             edges=edges,
             nodes=nodes,
         )
         validate_snapshot_window(window)
         yield window
-
-        window_start += step_delta
-        index += 1
 
 
 # ---------------------------------------------------------------------------
@@ -1150,6 +1373,9 @@ def parallel_build_snapshots(
     win_delta = _parse_window_size(window)
     step_delta = _parse_window_size(step) if step else win_delta
 
+    if chunk_size is None or chunk_size <= 0:
+        chunk_size = DEFAULT_STREAM_CHUNK_SIZE
+
     # Resolve time bounds
     from sqlalchemy import func as sqlfunc
     from sqlalchemy import select
@@ -1175,15 +1401,11 @@ def parallel_build_snapshots(
     finally:
         session.close()
 
-    # Pre-compute all window arguments
-    windows_args: list[tuple[int, datetime, datetime, int, datetime]] = []
-    window_start = t0
-    index = 0
-    while window_start < t_now:
-        window_end = min(window_start + win_delta, t_now)
-        windows_args.append((index, window_start, window_end, chunk_size, t_now))
-        window_start += step_delta
-        index += 1
+    # Pre-compute all window arguments from the one boundary definition.
+    windows_args: list[tuple[int, datetime, datetime, int, datetime]] = [
+        (bounds.index, bounds.start, bounds.end, chunk_size, t_now)
+        for bounds in iter_window_bounds(t0, t_now, window, step)
+    ]
 
     if not windows_args:
         return []

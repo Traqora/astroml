@@ -583,10 +583,24 @@ class FeatureStorage:
 
         # Filter by entity IDs if specified
         if entity_ids:
-            values = values[values.index.isin(entity_ids)]
+            if "account_id" in values.columns:
+                values = values[values["account_id"].astype(str).isin(entity_ids)]
+            elif "entity_id" in values.columns:
+                values = values[values["entity_id"].astype(str).isin(entity_ids)]
+            else:
+                values = values[values.index.astype(str).isin(entity_ids)]
 
-        # TODO: Implement point-in-time filtering if timestamp is provided
-        # This would require storing multiple versions of feature values
+        if timestamp is not None:
+            if "timestamp" in values.columns:
+                try:
+                    cutoff = pd.Timestamp(timestamp)
+                    stored = pd.to_datetime(values["timestamp"])
+                    values = values.loc[stored.eq(cutoff)]
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(f"invalid snapshot timestamp {timestamp!r}") from exc
+            elif isinstance(values.index, pd.DatetimeIndex):
+                cutoff = pd.Timestamp(timestamp)
+                values = values.loc[values.index == cutoff]
 
         return values
 
@@ -1290,7 +1304,7 @@ class FeatureStore:
         self,
         feature_name: str,
         entity_ids: list[str] | None = None,
-        timestamp: datetime | None = None,
+        timestamp: datetime | str | pd.Timestamp | None = None,
         use_cache: bool = True,
     ) -> pd.DataFrame | None:
         """Retrieve stored feature values with lazy loading.
@@ -1303,6 +1317,9 @@ class FeatureStore:
         if feature_def is None:
             return None
         feature_id = feature_def.feature_id
+
+        if timestamp is not None:
+            use_cache = False
 
         # Cache lookup
         cached_values = self._lookup_cached_values(feature_id, feature_name, entity_ids, use_cache)
@@ -1318,6 +1335,26 @@ class FeatureStore:
             self._cache_feature_values(feature_id, feature_name, values)
 
         return values
+
+    def get_features_by_account_snapshot(
+        self,
+        feature_name: str,
+        account_id: str,
+        snapshot_time: datetime | str | pd.Timestamp,
+    ) -> pd.DataFrame | None:
+        """Read one account's stored features at an exact snapshot timestamp."""
+        if account_id is None or not str(account_id).strip():
+            raise ValueError("account_id must not be empty")
+        try:
+            pd.Timestamp(snapshot_time)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"invalid snapshot timestamp {snapshot_time!r}") from exc
+        return self.get_feature(
+            feature_name,
+            entity_ids=[str(account_id)],
+            timestamp=snapshot_time,
+            use_cache=False,
+        )
 
     def _resolve_feature_def(self, feature_name: str) -> FeatureDefinition | None:
         """Resolve a feature definition, using the metadata cache when possible."""

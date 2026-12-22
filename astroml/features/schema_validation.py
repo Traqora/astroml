@@ -198,9 +198,15 @@ class ColumnSchema:
         dtype_map = {
             "int": ["int64", "int32", "int16", "int8", "uint64", "uint32", "uint16", "uint8"],
             "float": ["float64", "float32"],
-            "str": ["object", "string"],
+            "str": ["object", "string", "str"],
             "bool": ["bool"],
-            "datetime": ["datetime64[ns]", "datetime64[ns, UTC]"],
+            "datetime": [
+                "datetime64[ns]",
+                "datetime64[us]",
+                "datetime64[ms]",
+                "datetime64[s]",
+                "datetime64[ns, UTC]",
+            ],
         }
 
         if self.dtype in dtype_map:

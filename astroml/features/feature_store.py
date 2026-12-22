@@ -335,12 +335,25 @@ class FeatureStorage:
                     created_at TEXT NOT NULL,
                     PRIMARY KEY (feature_id, parent_feature_id)
                 );
+
+                CREATE TABLE IF NOT EXISTS feature_batches (
+                    batch_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    feature_id TEXT NOT NULL,
+                    source_snapshot TEXT NOT NULL,
+                    stored_at TEXT NOT NULL,
+                    row_count INTEGER NOT NULL,
+                    metadata TEXT NOT NULL
+                );
                 
                 CREATE INDEX IF NOT EXISTS idx_feature_definitions_name 
                     ON feature_definitions(name);
                 
                 CREATE INDEX IF NOT EXISTS idx_feature_definitions_status 
                     ON feature_definitions(status);
+
+                CREATE INDEX IF NOT EXISTS idx_feature_batches_feature_snapshot
+                    ON feature_batches(feature_id, source_snapshot);
+            """)
             """
             )
 
@@ -513,6 +526,8 @@ class FeatureStorage:
         feature_id: str,
         values: pd.DataFrame,
         metadata: dict[str, Any] | None = None,
+        source_snapshot: str | datetime | pd.Timestamp | None = None,
+        snapshot_time: str | datetime | pd.Timestamp | None = None,
         definition: FeatureDefinition | None = None,
     ) -> None:
         """Store computed feature values and their definition alongside them.
@@ -526,6 +541,114 @@ class FeatureStorage:
         Args:
             feature_id: Feature identifier
             values: DataFrame with feature values indexed by entity
+            metadata: Additional metadata
+            source_snapshot: Identifier or timestamp of the source snapshot
+            snapshot_time: Alias for source_snapshot
+        """
+        if source_snapshot is not None and snapshot_time is not None:
+            raise ValueError("provide either source_snapshot or snapshot_time, not both")
+
+        batch_snapshot = source_snapshot if source_snapshot is not None else snapshot_time
+        if batch_snapshot is None and metadata:
+            batch_snapshot = metadata.get("source_snapshot") or metadata.get("snapshot_time")
+        if batch_snapshot is None:
+            timestamp_column = "timestamp" if "timestamp" in values.columns else None
+            if timestamp_column is not None and not values.empty:
+                batch_snapshot = pd.to_datetime(values[timestamp_column]).max()
+            else:
+                batch_snapshot = datetime.utcnow()
+
+        if isinstance(batch_snapshot, str) and not batch_snapshot.strip():
+            raise ValueError("source_snapshot must not be empty")
+        if isinstance(batch_snapshot, pd.Timestamp):
+            batch_snapshot_text = batch_snapshot.isoformat()
+        elif isinstance(batch_snapshot, datetime):
+            batch_snapshot_text = batch_snapshot.isoformat()
+        else:
+            try:
+                batch_snapshot_text = pd.Timestamp(batch_snapshot).isoformat()
+            except (TypeError, ValueError) as exc:
+                text = str(batch_snapshot).strip()
+                if not text:
+                    raise ValueError("source_snapshot must not be empty") from exc
+                batch_snapshot_text = text
+
+        batch_metadata = dict(metadata or {})
+        batch_metadata["source_snapshot"] = batch_snapshot_text
+
+        # Store as parquet file for efficient storage and retrieval
+        file_path = self.data_path / f"{feature_id}.parquet"
+
+        # Add metadata to DataFrame
+        values.attrs["metadata"] = batch_metadata
+        values.attrs["feature_id"] = feature_id
+        values.attrs["source_snapshot"] = batch_snapshot_text
+        values.attrs["stored_at"] = datetime.utcnow().isoformat()
+
+        values.to_parquet(file_path, index=True)
+
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute(
+                """
+                INSERT INTO feature_batches
+                    (feature_id, source_snapshot, stored_at, row_count, metadata)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    feature_id,
+                    batch_snapshot_text,
+                    values.attrs["stored_at"],
+                    len(values),
+                    json.dumps(batch_metadata),
+                ),
+            )
+        logger.info(f"Stored {len(values)} feature values for {feature_id}")
+
+    def get_feature_batches(self, feature_id: str) -> list[dict[str, Any]]:
+        """List recorded source snapshots for a feature, newest first."""
+        with sqlite3.connect(self.db_path) as conn:
+            cursor = conn.execute(
+                """
+                SELECT batch_id, feature_id, source_snapshot, stored_at, row_count, metadata
+                FROM feature_batches
+                WHERE feature_id = ?
+                ORDER BY batch_id DESC
+                """,
+                (feature_id,),
+            )
+            rows = cursor.fetchall()
+
+        return [
+            {
+                "batch_id": row[0],
+                "feature_id": row[1],
+                "source_snapshot": row[2],
+                "stored_at": row[3],
+                "row_count": row[4],
+                "metadata": _safe_json_loads(row[5], default={}),
+            }
+            for row in rows
+        ]
+
+    def get_feature_source_snapshot(self, feature_id: str) -> str | None:
+        """Return the source snapshot for the latest stored batch."""
+        batches = self.get_feature_batches(feature_id)
+        return batches[0]["source_snapshot"] if batches else None
+
+    def store_feature_batch(
+        self,
+        feature_id: str,
+        values: pd.DataFrame,
+        source_snapshot: str | datetime | pd.Timestamp,
+        metadata: dict[str, Any] | None = None,
+    ) -> None:
+        """Store a feature batch with an explicit source snapshot."""
+        self.store_feature_values(
+            feature_id,
+            values,
+            metadata=metadata,
+            source_snapshot=source_snapshot,
+        )
             metadata: Additional metadata, persisted in the sidecar
             definition: Definition of the version being written, persisted in
                 the sidecar. Omit for legacy writers; the values file is then
@@ -1201,6 +1324,8 @@ class FeatureStore:
         validate_schema: bool = True,
         dry_run: bool = False,
         auto_register: bool = True,
+        source_snapshot: str | datetime | pd.Timestamp | None = None,
+        snapshot_time: str | datetime | pd.Timestamp | None = None,
     ) -> ValidationResult:
         """Store computed feature values.
 
@@ -1211,6 +1336,8 @@ class FeatureStore:
             validate_schema: Whether to validate schema before storing
             dry_run: If True, validate but don't store
             auto_register: Whether to auto-register definition if not found
+            source_snapshot: Source snapshot identifier or timestamp for the batch
+            snapshot_time: Alias for source_snapshot
 
         Returns:
             ValidationResult if validate_schema=True, otherwise empty ValidationResult
@@ -1250,6 +1377,14 @@ class FeatureStore:
 
         # Store values if not dry run
         if not dry_run:
+            if source_snapshot is not None and snapshot_time is not None:
+                raise ValueError("provide either source_snapshot or snapshot_time, not both")
+            self.storage.store_feature_values(
+                feature_def.feature_id,
+                values,
+                metadata,
+                source_snapshot=source_snapshot,
+                snapshot_time=snapshot_time,
             self.storage.store_feature_values(
                 feature_def.feature_id, values, metadata, definition=feature_def
             )

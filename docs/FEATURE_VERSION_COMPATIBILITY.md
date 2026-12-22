@@ -119,6 +119,30 @@ table is the author's responsibility.
 | Validation | With `validate_schema=True` (the default), values are checked against `FEATURE_VALUE_SCHEMA` (`entity_id: str`, `value: float`, `timestamp: datetime`, at least one row). Every issue is reported as a **warning** in the returned `ValidationResult`, and the write still happens, including for an empty frame. Callers must read `result.issues` themselves. `dry_run=True` validates and writes nothing. |
 | Point-in-time | Not supported for stored values in v1: the `timestamp` argument of `get_feature()` is accepted but ignored. Use the offline store (`get_historical_features`) for point-in-time reads. |
 
+## 5a. Source snapshot lineage
+
+Every write creates one feature-batch record in SQLite. Pass an explicit source
+snapshot with `source_snapshot`; `snapshot_time` is accepted as an alias.
+
+```python
+store.store_feature(
+    "tx_velocity",
+    values,
+    validate_schema=False,
+    source_snapshot="snapshot-2024-01-08",
+)
+
+batches = store.storage.get_feature_batches("tx_velocity_v1")
+latest = store.storage.get_feature_source_snapshot("tx_velocity_v1")
+```
+
+The source snapshot is stored in the batch metadata and in the DataFrame
+metadata. An empty snapshot identifier is rejected and no values or batch
+record are written. For calls that omit the argument, the store falls back to
+the maximum `timestamp` column when present, otherwise the write time. V1
+callers should always pass the explicit snapshot they computed; this makes
+lineage reproducible and avoids relying on the fallback.
+
 ## 6. Freshness guarantees
 
 | Read path | Guarantee |

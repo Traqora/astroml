@@ -26,15 +26,10 @@ import argparse
 import json
 import math
 import sys
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
-from collections.abc import Sequence
-from datetime import datetime, timezone
 import logging
-import sys
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any
 
@@ -117,6 +112,8 @@ def _field_failure(spec: NormalizedFieldSpec, value: Any) -> str | None:
             return f"expected a number, got {type(value).__name__}"
         if not math.isfinite(float(value)):
             return f"expected a finite number, got {value!r}"
+        if float(value) < 0:
+            return f"expected a non-negative number, got {value!r}"
         return None
 
     if spec.kind == "datetime":
@@ -186,7 +183,7 @@ def _normalize_timestamp(iso_string: str) -> datetime:
     value, so downstream snapshots and JSON records are identical for the same
     instant.
     """
-    parsed = _parse_datetime(iso_string)
+    parsed = _parse_created_at(iso_string)
     if parsed.tzinfo is None or parsed.utcoffset() is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
     return parsed.astimezone(timezone.utc)
@@ -426,13 +423,8 @@ def normalize_operation(data: dict) -> NormalizedTransaction:
 
     normalized_asset = extract_asset_string(data)
 
-    timestamp = _normalize_timestamp(data["created_at"])
-    timestamp = _parse_datetime(fields["created_at"])
-    transaction_hash = fields["transaction_hash"]
-    timestamp = _parse_datetime(data["created_at"])
+    timestamp = _normalize_timestamp(fields["created_at"])
     transaction_hash = _extract_transaction_hash(data)
-    timestamp = _parse_created_at(data["created_at"])
-    transaction_hash = data["transaction_hash"]
     ledger_sequence, operation_id = _natural_key(data)
 
     record = NormalizedTransaction(
@@ -473,13 +465,8 @@ def normalize_path_payment_hops(data: dict) -> list[NormalizedTransaction]:
     if not hops:
         return [normalize_operation(data)]
 
-    timestamp = _normalize_timestamp(data["created_at"])
-    timestamp = _parse_datetime(fields["created_at"])
-    transaction_hash = fields["transaction_hash"]
-    timestamp = _parse_datetime(data["created_at"])
+    timestamp = _normalize_timestamp(fields["created_at"])
     transaction_hash = _extract_transaction_hash(data)
-    timestamp = _parse_created_at(data["created_at"])
-    transaction_hash = data["transaction_hash"]
     ledger_sequence, operation_id = _natural_key(data)
 
     records = [

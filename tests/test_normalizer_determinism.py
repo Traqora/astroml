@@ -104,6 +104,11 @@ def test_non_finite_or_invalid_amounts_are_rejected_deterministically(bad_amount
         normalize_operation(_payment(amount=bad_amount))
 
 
+def test_negative_payment_amount_is_rejected():
+    with pytest.raises(IngestionError, match="non-negative"):
+        normalize_operation(_payment(amount="-0.01"))
+
+
 def test_path_payment_non_finite_amount_is_rejected():
     payload = _payment(
         type="path_payment_strict_send",

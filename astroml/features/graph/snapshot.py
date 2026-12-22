@@ -234,14 +234,17 @@ def _mask_account_id(value: str) -> str:
 class Edge:
     src: str
     dst: str
-    # Epoch seconds for efficient comparisons; can be any monotonic numeric timestamp
+    # Epoch seconds for efficient comparisons; can be any monotonic numeric timestamp.
     timestamp: int
+    asset: str = "UNKNOWN"
+    amount: float | None = None
 
     def __repr__(self) -> str:
         """Mask src/dst so accidentally logging an Edge can't leak account ids."""
         return (
             f"Edge(src={_mask_account_id(self.src)!r}, "
-            f"dst={_mask_account_id(self.dst)!r}, timestamp={self.timestamp!r})"
+            f"dst={_mask_account_id(self.dst)!r}, timestamp={self.timestamp!r}, "
+            f"asset={self.asset!r}, amount={self.amount!r})"
         )
 
 
@@ -269,6 +272,8 @@ def payment_edge(
     sender: str | None,
     receiver: str | None,
     timestamp: datetime | None,
+    asset: str | None = None,
+    amount: float | None = None,
 ) -> Edge | None:
     """Build the graph edge for one normalized payment row, if it is one.
 
@@ -278,20 +283,23 @@ def payment_edge(
     * no receiver -> ``None``: a contract call or similar is not a payment;
     * sender == receiver -> ``None``: self-payments are not edges (a self-loop
       makes degree-based features lie);
-    * otherwise a directed ``sender -> receiver`` edge stamped with the
-      ledger close time as UTC epoch seconds.
+        * otherwise a directed ``sender -> receiver`` edge stamped with the
+            ledger close time as UTC epoch seconds and carrying its canonical asset.
 
     Args:
         sender: Source account address.
         receiver: Destination account address, or None.
         timestamp: Ledger close time (naive UTC or timezone-aware).
+        asset: Canonical asset identity, or None for legacy rows without one.
+        amount: Normalized transfer amount when available.
 
     Returns:
         The edge, or ``None`` when the row does not describe a payment
         between two distinct accounts.
 
     Raises:
-        ValueError: ``sender`` is missing/blank, or ``timestamp`` is missing.
+        ValueError: ``sender`` is missing/blank, ``receiver`` or asset is
+            blank, the asset is non-string, or ``timestamp`` is missing.
     """
     if sender is None or not str(sender).strip():
         raise ValueError("payment row has no sender")
@@ -301,22 +309,33 @@ def payment_edge(
         return None
     if timestamp is None:
         raise ValueError("payment row has no timestamp")
-    return Edge(src=sender, dst=receiver, timestamp=_epoch_seconds(timestamp))
+    if asset is not None and (not isinstance(asset, str) or not asset.strip()):
+        raise ValueError("payment row has an invalid asset")
+    return Edge(
+        src=sender,
+        dst=receiver,
+        timestamp=_epoch_seconds(timestamp),
+        asset=asset or "UNKNOWN",
+        amount=amount,
+    )
 
 
 def edges_from_payment_rows(rows: Iterator[Any]) -> Iterator[Edge]:
     """Yield the payment edges of ``rows``, in the order the rows arrive.
 
     Rows may be ORM objects, SQLAlchemy rows or mappings carrying
-    ``sender``, ``receiver`` and ``timestamp``. Non-payment rows are skipped
-    (see :func:`payment_edge`); malformed ones raise ``ValueError`` rather
-    than silently disappearing.
+    ``sender``, ``receiver`` and ``timestamp`` and optionally ``asset`` and
+    ``amount``. Older rows without asset identity use ``UNKNOWN``. Non-payment
+    rows are skipped (see :func:`payment_edge`); malformed ones raise
+    ``ValueError`` rather than silently disappearing.
     """
     for row in rows:
         edge = payment_edge(
             _row_value(row, "sender"),
             _row_value(row, "receiver"),
             _row_value(row, "timestamp"),
+            _row_value(row, "asset"),
+            _row_value(row, "amount"),
         )
         if edge is not None:
             yield edge
@@ -369,14 +388,22 @@ def validate_temporal_order(edges: Sequence[Edge], *, context: str = "edges") ->
 def _ensure_sorted_by_ts(edges: Sequence[Edge]) -> list[Edge]:
     """Return ``edges`` in the canonical temporal order — issue #732.
 
-    Sorted by ``(timestamp, src, dst)`` and not by timestamp alone: several
-    operations share a ledger's timestamp, and sorting on the timestamp alone
-    left the order within each group of ties up to the caller's input order, so
-    the same set of edges could produce two different sequences.  Adding the
-    endpoints makes the result a property of the edges rather than of how they
-    arrived.
+    Sorted by ``(timestamp, src, dst, asset, amount)`` and not by timestamp
+    alone: operations share timestamps and endpoints, so those attributes are
+    included to make the sequence a property of the edges rather than of how
+    they arrived.
     """
-    return sorted(edges, key=lambda e: (e.timestamp, e.src, e.dst))
+    return sorted(
+        edges,
+        key=lambda e: (
+            e.timestamp,
+            e.src,
+            e.dst,
+            e.asset,
+            e.amount is not None,
+            e.amount if e.amount is not None else 0.0,
+        ),
+    )
 
 
 @cached_graph_snapshot(ttl_seconds=1800)
@@ -916,9 +943,6 @@ def iter_db_snapshot_edges(
 
         session = get_session()
 
-    win_delta = _parse_window_size(window)
-    step_delta = _parse_window_size(step) if step else win_delta
-
     if chunk_size is None or chunk_size <= 0:
         chunk_size = DEFAULT_STREAM_CHUNK_SIZE
 
@@ -937,14 +961,13 @@ def iter_db_snapshot_edges(
         t0 = t0.replace(tzinfo=timezone.utc)
 
     for bounds in iter_window_bounds(t0, t_now, window, step):
-    for index, window_start, window_end in _iter_window_slices(
-        t0, t_now, win_delta, step_delta
-    ):
         result = session.execute(
             select(
                 NormalizedTransaction.sender,
                 NormalizedTransaction.receiver,
                 NormalizedTransaction.timestamp,
+                NormalizedTransaction.asset,
+                NormalizedTransaction.amount,
             )
             .where(
                 NormalizedTransaction.timestamp >= _naive_utc_bound(bounds.start),
@@ -1010,6 +1033,8 @@ def _build_snapshot_window(
                     NormalizedTransaction.sender,
                     NormalizedTransaction.receiver,
                     NormalizedTransaction.timestamp,
+                    NormalizedTransaction.asset,
+                    NormalizedTransaction.amount,
                 )
                 .where(
                     NormalizedTransaction.timestamp >= _naive_utc_bound(window_start),
@@ -1017,7 +1042,7 @@ def _build_snapshot_window(
                     NormalizedTransaction.receiver.isnot(None),
                     NormalizedTransaction.sender != NormalizedTransaction.receiver,
                 )
-                .order_by(NormalizedTransaction.timestamp)
+                .order_by(*_snapshot_ordering())
             )
 
             edges: list[Edge] = []
@@ -1194,7 +1219,6 @@ def iter_db_snapshots(
         t0 = t0.replace(tzinfo=timezone.utc)
 
     bounds_iter = iter_window_bounds(t0, t_now, window, step)
-    slices = _iter_window_slices(t0, t_now, win_delta, step_delta)
 
     if workers > 1 and not session_provided:
         session.close()
@@ -1213,11 +1237,6 @@ def iter_db_snapshots(
                         exhausted = True
                         break
                     futures[bounds.index] = executor.submit(
-                        index, window_start, window_end = next(slices)
-                    except StopIteration:
-                        exhausted = True
-                        break
-                    futures[index] = executor.submit(
                         _build_snapshot_window_with_retry,
                         bounds.index,
                         bounds.start,
@@ -1243,12 +1262,13 @@ def iter_db_snapshots(
         return
 
     for bounds in bounds_iter:
-    for index, window_start, window_end in slices:
         result = session.execute(
             select(
                 NormalizedTransaction.sender,
                 NormalizedTransaction.receiver,
                 NormalizedTransaction.timestamp,
+                NormalizedTransaction.asset,
+                NormalizedTransaction.amount,
             ).where(
                 NormalizedTransaction.timestamp >= _naive_utc_bound(bounds.start),
                 _end_bound_filter(NormalizedTransaction.timestamp, bounds.end, t_now),

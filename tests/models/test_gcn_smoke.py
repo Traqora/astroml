@@ -29,6 +29,27 @@ ISOLATED = (42, 43, 44)
 EPOCHS = 60
 
 
+def test_seeded_initialization_is_reproducible_without_changing_global_rng() -> None:
+    torch.manual_seed(101)
+    expected_next_draw = torch.rand(1)
+
+    torch.manual_seed(101)
+    first = GCN(4, 8, NUM_CLASSES, seed=17)
+    actual_next_draw = torch.rand(1)
+    second = GCN(4, 8, NUM_CLASSES, seed=17)
+
+    assert torch.equal(actual_next_draw, expected_next_draw)
+    assert all(
+        torch.equal(first.state_dict()[key], second.state_dict()[key])
+        for key in first.state_dict()
+    )
+
+
+def test_initialization_rejects_an_invalid_seed() -> None:
+    with pytest.raises(ValueError, match="Seed must"):
+        GCN(4, 8, NUM_CLASSES, seed=-1)
+
+
 def _synthetic_graph() -> dict[str, "torch.Tensor"]:
     """A learnable graph: class signal in the features, edges between same-class nodes."""
     generator = torch.Generator().manual_seed(7)
@@ -150,7 +171,8 @@ def test_a_saved_checkpoint_reproduces_the_predictions(
     model, prepared = run["model"], run["prepared"]
     path = save_gcn_checkpoint(model, tmp_path / "baseline.pt")  # type: ignore[arg-type]
 
-    reloaded = load_gcn_checkpoint(path).model
+    reloaded = load_gcn_checkpoint(path, map_location="cpu").model
+    assert all(parameter.device.type == "cpu" for parameter in reloaded.parameters())
     with torch.no_grad():
         expected = model(prepared.x, prepared.edge_index)  # type: ignore[operator, attr-defined]
         actual = reloaded(prepared.x, prepared.edge_index)  # type: ignore[attr-defined]

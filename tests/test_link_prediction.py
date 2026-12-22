@@ -538,3 +538,51 @@ class TestFutureLeakageGuard:
         # Model, optimizer and features are None: the guard must fail first.
         with pytest.raises(LeakageError):
             task.train_step(None, None, leaked, None)  # type: ignore[arg-type]
+# Seeded negative sampling (#1188)
+# ---------------------------------------------------------------------------
+
+
+class TestSeededNegativeSampling:
+    """Same seed, same negatives, regardless of how many splits were sampled first."""
+
+    def _splits(self, seed: int | None):
+        task = LinkPredictionTask(_make_edges(60, max_ledger=12), n_future=2, seed=seed)
+        return task, task.build_splits()
+
+    def test_same_seed_gives_same_negatives_across_instances(self):
+        task_a, splits_a = self._splits(seed=7)
+        task_b, splits_b = self._splits(seed=7)
+        assert len(splits_a) >= 2
+        for sa, sb in zip(splits_a, splits_b):
+            assert torch.equal(task_a.sample_negatives(sa), task_b.sample_negatives(sb))
+
+    def test_negatives_for_a_split_do_not_depend_on_call_order(self):
+        task_fwd, splits = self._splits(seed=11)
+        forward = [task_fwd.sample_negatives(s) for s in splits]
+
+        task_rev, splits_rev = self._splits(seed=11)
+        reverse = [task_rev.sample_negatives(s) for s in reversed(splits_rev)]
+        reverse.reverse()
+
+        for a, b in zip(forward, reverse):
+            assert torch.equal(a, b)
+
+    def test_repeated_calls_on_the_same_split_are_identical(self):
+        task, splits = self._splits(seed=3)
+        first = task.sample_negatives(splits[0])
+        second = task.sample_negatives(splits[0])
+        assert torch.equal(first, second)
+
+    def test_different_seeds_give_different_negatives(self):
+        task_a, splits_a = self._splits(seed=1)
+        task_b, splits_b = self._splits(seed=2)
+        differs = any(
+            not torch.equal(task_a.sample_negatives(sa), task_b.sample_negatives(sb))
+            for sa, sb in zip(splits_a, splits_b)
+        )
+        assert differs
+
+    def test_unseeded_task_still_produces_valid_negatives(self):
+        task, splits = self._splits(seed=None)
+        neg = task.sample_negatives(splits[0])
+        assert neg.dim() == 2 and neg.size(0) == 2

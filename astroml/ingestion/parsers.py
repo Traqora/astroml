@@ -28,6 +28,11 @@ _PATH_PAYMENT_TYPES = {
 _ASSET_CODE_RE = re.compile(r"^[A-Za-z0-9]{1,12}$")
 _STELLAR_PUBLIC_KEY_RE = re.compile(r"^G[A-Za-z0-9]{55}$")
 
+# Canonical identifiers used in normalized_transactions.asset (issue #1146).
+NATIVE_ASSET = "XLM"
+UNKNOWN_ASSET = "UNKNOWN"
+_ISSUED_ASSET_TYPES = frozenset({"credit_alphanum4", "credit_alphanum12"})
+
 
 def _parse_datetime(iso_string: str) -> datetime:
     """Parse an ISO 8601 timestamp from Horizon into a timezone-aware datetime."""
@@ -205,8 +210,77 @@ def _extract_asset(data: dict) -> tuple[str | None, str | None]:
     return (data.get("asset_code"), data.get("asset_issuer"))
 
 
+def normalize_asset_identity(
+    asset_type: str | None,
+    asset_code: str | None,
+    asset_issuer: str | None,
+) -> str:
+    """Return the canonical asset identity for one asset descriptor (issue #1146).
+
+    Canonical rules:
+
+    - ``asset_type == "native"`` always maps to ``XLM``. Stray code/issuer
+      fields on a native descriptor cannot change its identity.
+    - An issued asset's identity is ``"<code>:<issuer>"``. The asset code is
+      kept verbatim because Stellar asset codes are case-sensitive, while the
+      issuer is canonicalised to upper case (StrKey public keys are upper-case
+      base32) so the same issuer is not split into two identities.
+    - A code with no issuer is returned bare only when the descriptor does
+      not explicitly declare an issued asset type (legacy/partial payloads).
+      For ``credit_alphanum4`` / ``credit_alphanum12`` the issuer is mandatory:
+      returning just the code would conflate the same code across issuers.
+    - A descriptor with no asset fields maps to ``UNKNOWN``.
+
+    Raises:
+        IngestionError: if a present code or issuer is malformed, if an issued
+            asset has a code but no issuer, or if an issuer is present without
+            a code.
+    """
+    if asset_type == "native":
+        return NATIVE_ASSET
+
+    issued_declared = asset_type in _ISSUED_ASSET_TYPES
+    code = asset_code if asset_code not in ("", None) else None
+    issuer = asset_issuer if asset_issuer not in ("", None) else None
+
+    if code is None and issuer is None:
+        return UNKNOWN_ASSET
+
+    if code is not None:
+        if not isinstance(code, str) or not _ASSET_CODE_RE.match(code):
+            raise IngestionError(
+                f"Invalid asset code: {code!r}", asset_code=code, asset_issuer=issuer
+            )
+    else:
+        raise IngestionError(
+            f"Invalid asset: issuer {issuer!r} has no asset code",
+            asset_issuer=issuer,
+        )
+
+    if issuer is not None:
+        if not isinstance(issuer, str) or not _STELLAR_PUBLIC_KEY_RE.match(issuer):
+            raise IngestionError(
+                f"Invalid asset issuer: {issuer!r}", asset_code=code, asset_issuer=issuer
+            )
+        return f"{code}:{issuer.upper()}"
+
+    if code == NATIVE_ASSET and not issued_declared:
+        return NATIVE_ASSET
+    if issued_declared:
+        raise IngestionError(
+            f"Invalid asset: issued asset {code!r} is missing an asset issuer",
+            asset_code=code,
+        )
+    return code
+
+
 def extract_asset_string(data: dict, prefix: str = "") -> str:
     """Extract and format an asset string consistently as code:issuer or XLM.
+
+    When ``prefix`` is supplied (for example ``"source_"`` on a path payment),
+    only that prefixed descriptor is consulted. Falling back to the unprefixed
+    destination fields would assign the destination asset identity to the
+    source hop.
 
     Raises:
         IngestionError: if a non-native asset's code or issuer is present
@@ -218,32 +292,18 @@ def extract_asset_string(data: dict, prefix: str = "") -> str:
             insertion, catches a corrupt or malicious Horizon payload at
             the ingestion boundary instead of writing bad data to the
             normalized_transactions table and discovering it downstream.
+            An explicitly issued asset without an issuer is also rejected so
+            identity is never ambiguous across issuers.
     """
-    asset_type = data.get(f"{prefix}asset_type", data.get("asset_type", ""))
-    if asset_type == "native":
-        return "XLM"
-
-    code = data.get(f"{prefix}asset_code", data.get("asset_code"))
-    issuer = data.get(f"{prefix}asset_issuer", data.get("asset_issuer"))
-
-    if code == "XLM" and not issuer:
-        return "XLM"
-    elif code and issuer:
-        if not _ASSET_CODE_RE.match(str(code)):
-            raise IngestionError(
-                f"Invalid asset code: {code!r}", asset_code=code, asset_issuer=issuer
-            )
-        if not _STELLAR_PUBLIC_KEY_RE.match(str(issuer)):
-            raise IngestionError(
-                f"Invalid asset issuer: {issuer!r}", asset_code=code, asset_issuer=issuer
-            )
-        return f"{code}:{issuer}"
-    elif code:
-        if not _ASSET_CODE_RE.match(str(code)):
-            raise IngestionError(f"Invalid asset code: {code!r}", asset_code=code)
-        return str(code)
+    if prefix:
+        asset_type = data.get(f"{prefix}asset_type")
+        code = data.get(f"{prefix}asset_code")
+        issuer = data.get(f"{prefix}asset_issuer")
     else:
-        return "UNKNOWN"
+        asset_type = data.get("asset_type")
+        code = data.get("asset_code")
+        issuer = data.get("asset_issuer")
+    return normalize_asset_identity(asset_type, code, issuer)
 
 
 def extract_path_payment_hops(data: dict) -> list[dict]:

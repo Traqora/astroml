@@ -1,0 +1,17 @@
+{
+  "operation_type": "payment",
+  "expect_error_type": "IngestionError",
+  "expect_error_match": "asset code",
+  "operation": {
+    "id": "53919019438081",
+    "type": "payment",
+    "source_account": "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "to": "GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+    "amount": "10.0",
+    "asset_type": "credit_alphanum4",
+    "asset_code": "TOO-LONG-CODE!!",
+    "asset_issuer": "GIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII",
+    "created_at": "2024-01-15T12:30:00Z",
+    "transaction_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  }
+}

@@ -25,6 +25,7 @@ Key classes
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import random
 from collections.abc import Sequence
@@ -34,6 +35,7 @@ import torch
 import torch.nn as nn
 
 from astroml.features.graph.snapshot import Edge
+from astroml.validation.leakage import LeakageError
 
 logger = logging.getLogger(__name__)
 
@@ -51,11 +53,15 @@ class LedgerSplit:
         context_edges: Edges used as the input graph (message-passing graph).
         future_edges: Edges observed in the next N ledgers (positive labels).
         node_index: Mapping from account-id string → contiguous integer index.
+        boundary: Ledger timestamp separating context from future. Context
+            edges must be strictly before it and future edges at or after it.
+            ``None`` skips the leakage guard (for splits built by hand).
     """
 
     context_edges: list[Edge]
     future_edges: list[Edge]
     node_index: dict[str, int]
+    boundary: int | None = None
 
     @property
     def num_nodes(self) -> int:
@@ -77,6 +83,27 @@ class LedgerSplit:
             return torch.zeros(2, 0, dtype=torch.long, device=device)
         src, dst = zip(*pairs)
         return torch.tensor([list(src), list(dst)], dtype=torch.long, device=device)
+
+
+def assert_no_future_leakage(split: LedgerSplit) -> None:
+    """Raise :class:`LeakageError` if context or future edges cross the boundary.
+
+    Context edges must have ``timestamp < boundary``, so no future transaction
+    reaches the message-passing graph. Future edges must have
+    ``timestamp >= boundary``, so no context transaction is used as a positive
+    label. A split with ``boundary=None`` is not checked.
+    """
+    if split.boundary is None:
+        return
+    leaked_context = [e for e in split.context_edges if e.timestamp >= split.boundary]
+    if leaked_context:
+        raise LeakageError(
+            f"{len(leaked_context)} context edge(s) at or after boundary {split.boundary}; "
+            "future edges must not enter the training context"
+        )
+    early_future = [e for e in split.future_edges if e.timestamp < split.boundary]
+    if early_future:
+        raise LeakageError(f"{len(early_future)} future edge(s) before boundary {split.boundary}")
 
 
 # ---------------------------------------------------------------------------
@@ -197,6 +224,7 @@ class LinkPredictionTask:
         self.context_ledgers = context_ledgers
         self.neg_sampling_ratio = neg_sampling_ratio
         self.device = device
+        self._seed = seed
         self._rng = random.Random(seed)
 
     # ------------------------------------------------------------------
@@ -247,13 +275,14 @@ class LinkPredictionTask:
                 accounts.add(e.dst)
             node_index = {acc: idx for idx, acc in enumerate(sorted(accounts))}
 
-            splits.append(
-                LedgerSplit(
-                    context_edges=context_edges,
-                    future_edges=future_edges,
-                    node_index=node_index,
-                )
+            split = LedgerSplit(
+                context_edges=context_edges,
+                future_edges=future_edges,
+                node_index=node_index,
+                boundary=boundary,
             )
+            assert_no_future_leakage(split)
+            splits.append(split)
 
         logger.info("Built %d link-prediction splits (n_future=%d)", len(splits), self.n_future)
         return splits
@@ -262,11 +291,30 @@ class LinkPredictionTask:
     # Negative sampling
     # ------------------------------------------------------------------
 
+    def _rng_for_split(self, split: LedgerSplit) -> random.Random:
+        """Return the RNG used to sample negatives for *split*.
+
+        With a seed, the RNG is derived from the seed and the split's own edges.
+        The negatives for a split then do not depend on how many other splits
+        were sampled first, or in what order. Without a seed the shared RNG is
+        used, so results are not reproducible.
+        """
+        if self._seed is None:
+            return self._rng
+        contents = (
+            self._seed,
+            sorted((e.src, e.dst, e.timestamp) for e in split.context_edges),
+            sorted((e.src, e.dst, e.timestamp) for e in split.future_edges),
+        )
+        digest = hashlib.sha256(repr(contents).encode("utf-8")).hexdigest()
+        return random.Random(digest)
+
     def sample_negatives(self, split: LedgerSplit) -> torch.Tensor:
         """Sample negative edges for *split*.
 
         Returns a ``[2, E_neg]`` LongTensor of (src, dst) pairs that do not
-        appear in ``split.future_edges``.
+        appear in ``split.future_edges``. With a ``seed`` set on the task, the
+        result for a given split is the same on every run.
         """
         n_pos = max(1, len(split.future_edges))
         n_neg = max(1, int(n_pos * self.neg_sampling_ratio))
@@ -280,7 +328,7 @@ class LinkPredictionTask:
             num_nodes=split.num_nodes,
             positive_set=pos_set,
             num_samples=n_neg,
-            rng=self._rng,
+            rng=self._rng_for_split(split),
         )
 
         if not neg_pairs:
@@ -313,6 +361,7 @@ class LinkPredictionTask:
         Returns:
             Scalar loss value for this step.
         """
+        assert_no_future_leakage(split)
         self._validate_node_features(model, split, node_features)
         model.train()
         optimizer.zero_grad()
@@ -419,5 +468,3 @@ class LinkPredictionTask:
         metrics["avg_precision"] = float(average_precision_score(labels, scores))
 
         return metrics
-
-

@@ -4,6 +4,9 @@
 `NormalizedTransaction` row. It does **not** reject operation types it does not understand;
 it extracts the fields it knows and leaves the rest empty.
 
+See [NORMALIZATION_V1_FIELDS.md](NORMALIZATION_V1_FIELDS.md) for the field-level
+contract on normalized account and transaction fields.
+
 ## Supported (fully mapped)
 
 | Operation type | Receiver | Amount | Asset |

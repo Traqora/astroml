@@ -148,8 +148,12 @@ Both are parsed from strings like ``'7d'``, ``'24h'``, ``'3600s'`` by
 zero or less is rejected: it used to be accepted, and produced an
 ``iter_db_snapshots`` loop that never advanced (issue #991).
 
-The bounds are **inclusive on both ends** (``>= start AND <= end``), and the
-last window is clamped:
+The bounds are **half-open** -- ``[start, end)`` -- for every window except
+the last, whose end is ``t_now`` itself and **included**. Adjacent
+non-overlapping windows therefore share an endpoint without double-counting a
+row that lands exactly on it: window N's end is window N+1's start, and the
+row belongs to N+1. Rolling windows (``step < window``) still overlap by
+design. The final window is clamped, never padded:
 
 .. code-block:: text
 
@@ -157,13 +161,23 @@ last window is clamped:
    |---- window 0 ----|
              |---- window 1 ----|
                        ...
-                                 |-- window n --|   <- end clamped to t_now
+                                 |-- window n --|   <- end clamped to t_now,
+                                                        inclusive only here
 
-   window_start advances by `step`, and iteration stops at window_start >= t_now
+   start advances by `step`, and iteration stops at start >= t_now
 
-So the final window can be *shorter* than requested. Nothing pads it, and
-:func:`~astroml.features.graph.snapshot.snapshot_last_n_days` documents the
-same inclusive convention for the ad-hoc case.
+:func:`~astroml.features.graph.snapshot.iter_window_bounds` is the single
+definition all three DB-backed builders use. It yields
+:class:`~astroml.features.graph.snapshot.WindowBounds` records
+(``index``, ``start``, ``end``, ``is_final``) whose ``contains()`` encodes the
+inclusive-final rule, so a consumer never has to re-derive it. A zero-width
+range has no windows, and an inverted range (``t0 > t_now``) is rejected
+rather than silently producing nothing. The final window can be *shorter*
+than requested.
+
+:func:`~astroml.features.graph.snapshot.snapshot_last_n_days` is the ad-hoc
+in-memory counterpart; it keeps its own inclusive-both-ends convention
+(``[now - days, now]``) because it is not part of the window series.
 
 Four ways to get the same windows
 ---------------------------------
